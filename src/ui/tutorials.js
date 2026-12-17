@@ -466,6 +466,65 @@ if ($flat -match "multi_sids=([0-9]+)") {
       ["**凭据最早到期时间**", "自动解出，无需填写", "取自 LARK_SUITE_ACCESS_TOKEN 的 exp，约 5–6 天"],
     ],
   },
+  minimax: {
+    intro: "MiniMax Code 的签到凭据是 OAuth 令牌（Access Token 以 `mmoat_` 开头、Refresh Token 以 `mmort_` 开头），"
+      + "不是 Cookie 也不是 JWT：解不出账号标识与到期时间，所以要自己起一个固定代号，并让工具在首次运行/测试时续一次期拿到到期时间。",
+    steps: [
+      step("先确认能登录 MiniMax 账号",
+        "凭据就是 MiniMax Code 桌面端登录后用的同一个 OAuth 账号。没装客户端也可以：下一步的脚本走官方设备码流程，在浏览器里登录授权即可。"),
+      step("在本机终端跑设备码登录脚本（Node 18+）",
+        "把下面这段存成 `minimax-login.mjs`，运行 `node minimax-login.mjs`。它会打印一条授权链接并开始轮询；"
+        + "链接 5 分钟内有效，过期就重新跑一次。",
+        `// minimax-login.mjs —— Node 18+，无需安装任何依赖
+import crypto from "node:crypto";
+const verifier = crypto.randomBytes(32).toString("base64url");
+const challenge = crypto.createHash("sha256").update(verifier).digest("base64url");
+const post = (path, fields) => fetch("https://account.minimax.cn" + path, {
+  method: "POST",
+  headers: { "Content-Type": "application/x-www-form-urlencoded", Accept: "application/json" },
+  body: new URLSearchParams(fields).toString(),
+});
+const auth = await (await post("/oauth2/device/code", {
+  client_id: "mcode-public", scope: "agent.default", audience: "agent-backend",
+  code_challenge: challenge, code_challenge_method: "S256",
+})).json();
+console.log("请在浏览器打开并确认授权：", auth.verification_uri_complete);
+for (;;) {
+  await new Promise((r) => setTimeout(r, (auth.interval || 3) * 1000));
+  const res = await post("/oauth2/token", {
+    grant_type: "urn:ietf:params:oauth:grant-type:device_code",
+    device_code: auth.device_code, client_id: "mcode-public", code_verifier: verifier,
+  });
+  const body = await res.json();
+  if (res.ok && body.access_token) {
+    console.log("Access Token  =", body.access_token);
+    console.log("Refresh Token =", body.refresh_token);
+    break;
+  }
+  if (body.error === "authorization_pending" || body.error === "slow_down") continue;
+  console.error("登录失败：", body.error || res.status, body.error_description || "");
+  process.exit(1);
+}`),
+      step("打开链接、登录并确认授权",
+        "打开脚本打印的授权链接，用要签到的 MiniMax 账号登录并确认。终端会自动轮询拿到令牌，"
+        + "把 `Access Token` 与 `Refresh Token` 两行分别粘进表单对应栏。"),
+      step("填「账号标识」与「签到时区」",
+        "账号标识自己起一个固定代号（如 `main`）——令牌不是 JWT，解不出账号，建号后不要再改。"
+        + "「签到时区」保持默认 `Asia/Shanghai` 即可。保存后点一下「测试」：它会用 Refresh Token 续一次期并写回到期时间。"),
+    ],
+    notes: [
+      note("info", "每日签到 400 积分，连续第 4、7 天各 1000，一周累计 4000，积分自到账起 30 天有效。"
+        + "面板里的 points 已含 bonus_points，工具照总数记、不重复相加。"),
+      note("warn", "Refresh Token 每用一次就换新串，旧串立即作废：同一份凭据别同时放进这个工具和别处（例如 DSH 插件）里刷新，"
+        + "否则一边成功、另一边下次就 login_required。真撞上了重新跑一次上面的脚本取新票即可。"),
+    ],
+    fields: [
+      ["**Access Token**", "脚本打印的第一行（`mmoat_` 开头）", "不是 JWT；过期由工具自动续期"],
+      ["**Refresh Token**", "脚本打印的第二行（`mmort_` 开头）", "一次性轮换，内核每次续期后当场写回"],
+      ["**账号标识**", "自己定的固定代号，如 `main`", "令牌解不出账号；建号后不可改"],
+      ["**签到时区**", "工具配置页，已预填 `Asia/Shanghai`（留空也回落到默认值）", "原样作为 `timezone_id` 传给上游，写错会报 invalid timezone_id"],
+    ],
+  },
 };
 
 // 渲染成 HTML。刻意保持得比表格窄一点 —— 界面是给"填表时瞄一眼"用的，

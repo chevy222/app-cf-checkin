@@ -4,7 +4,7 @@
 
 **跑在 Cloudflare Worker 上的离线自动签到台 · 部署一次后 cron 无人值守**
 
-🔄 离线无人值守 · 🆓 免费运行 · 🔐 口令保护 + 凭据脱敏 · ♻️ 断点续跑不重复领取 · 🛠️ 支持 Qoder / Trae / WorkBuddy / 69 云 / 豆包工作
+🔄 离线无人值守 · 🆓 免费运行 · 🔐 口令保护 + 凭据脱敏 · ♻️ 断点续跑不重复领取 · 🛠️ 支持 Qoder / Trae / WorkBuddy / 69 云 / 豆包工作 / MiniMax Code
 
 <img src="https://img.shields.io/badge/Cloudflare-Worker-F38020?style=for-the-badge&logo=cloudflare&logoColor=white" />
 <img src="https://img.shields.io/badge/Zero%20Runtime%20Deps-0%20package-A78BFA?style=for-the-badge" />
@@ -129,7 +129,7 @@ npm run deploy
 
 **第 6 步 ·（可选）绑自己的域名**：在 Cloudflare 面板 → Workers 和 Pages → 你的 Worker → 设置 → 域名和路由 → 添加自定义域名。该域名需已托管在这个 Cloudflare 账号下。不绑的话直接用 Cloudflare 送的 `*.workers.dev` 免费域名即可。
 
-浏览器打开、输入口令，按「新增账号」页左侧的教程把五家账号加进去，当天就能开始领。
+浏览器打开、输入口令，按「新增账号」页左侧的教程把六家账号加进去，当天就能开始领。
 
 ---
 
@@ -179,6 +179,7 @@ npm run dev
 多数工具的凭据都在**本机的客户端上**取值，平台不参与 —— 这一点是安全设计的核心。
 两个例外：69 云用的是网站登录邮箱和密码；豆包必须从浏览器 Network 里**整段复制 Cookie**
 （它的账号标识字段是 HttpOnly，Application 面板看不到，精简过的 Cookie 会报「无法从该字段得出账号标识」）。
+MiniMax Code 用官方设备码登录脚本换取 OAuth 令牌（`mmoat_` / `mmort_`，脚本见「新增账号」页教程），账号标识自己起固定代号。
 
 下面每一段脚本都整段复制到 **PowerShell** 回车即可（Windows）。
 **界面上也有同一份教程**（「新增账号」与「工具配置」页左侧）。
@@ -192,6 +193,7 @@ npm run dev
 | WorkBuddy | 官方短信登录接口换明文 Token | 无（uid 平台自己解） |
 | 69 云 | 机场网站的登录邮箱和密码 | 无（uid 就是邮箱） |
 | 豆包工作 | 浏览器 Network → 请求头里的整段 Cookie（无自动续期） | 无（Cookie 里解 `multi_sids` / `LARK_SUITE_ACCESS_TOKEN`） |
+| MiniMax Code | 设备码登录脚本打印的 Access Token / Refresh Token（自动续期） | 无（令牌不是 JWT，uid 手填固定代号） |
 
 ### Qoder
 
@@ -560,3 +562,16 @@ Write-Host "=================================" -ForegroundColor Cyan
 
 > `detail` 回 `campaign not found` 时，先确认「活动组代码」是 `pc_incentive_task_mvp_v3`、身份是「客户端（aid=1044603）」；
 > detail 失败不会挡住签到，真正的换季以 `checkin` 回 `code:2` 为准。
+
+### MiniMax Code
+
+凭据是 OAuth 令牌（Access Token 以 `mmoat_` 开头、Refresh Token 以 `mmort_` 开头），不是 Cookie 也不是 JWT；没有设备头、签名或验证码。
+令牌解不出账号标识与到期时间：账号标识自己起一个固定代号（如 `main`），到期时间由首次运行 /「测试」续期时按 `expires_in` 写回。
+
+**第 1 步 · 跑设备码登录脚本**（Node 18+）。「新增账号」页左侧教程里有整段可复制的 `minimax-login.mjs`：运行后打开它打印的授权链接、登录 MiniMax 账号并确认，终端会打印 `Access Token` 与 `Refresh Token`。
+
+**第 2 步 · 填到表单**。两枚令牌分别粘进「Access Token」「Refresh Token」，「账号标识」自定代号；「签到时区」已预填 `Asia/Shanghai`，不在中国时区才要改（留空也回落到它）。
+
+> 每日签到 400 积分，连续第 4、7 天各 1000，一周累计 4000，积分自到账起 30 天有效。
+> 面板里的 `points` 已含 `bonus_points`，签到台按总数记账、不重复相加；今日已签判据是 `is_today && status === 3`。
+> Refresh Token 每用一次就换新串，续期时内核当场写回：同一账号别在多处同时刷新（比如 DSH 插件），撞上了重新跑一次脚本取新票即可。

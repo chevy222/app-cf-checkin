@@ -5123,10 +5123,10 @@ test("版本号 = 构建时刻（北京时间 HHMM）：只看时钟，不看现
   assert.equal(stampFor.length, 1, "不要重新引入「现版本」参数");
 });
 
-test("[注册表里只有五家真实工具，夹具不许留在里面", async () => {
+test("[注册表里只有六家真实工具，夹具不许留在里面", async () => {
   // 夹具一旦留在注册表里就会产生真实副作用：占导航一格、被 cron 每 30 分钟调度一次、
   // 往 /runs 写假记录。演示工具不该有这些。所以它只在测试里临时注入。
-  assert.deepEqual(TOOLS.map((t) => t.id), ["qoder", "trae", "workbuddy", "69yun", "doubao"],
+  assert.deepEqual(TOOLS.map((t) => t.id), ["qoder", "trae", "workbuddy", "69yun", "doubao", "minimax"],
     `注册表不该含夹具或多出别的东西：${TOOLS.map((t) => t.id).join(", ")}`);
   assert.equal(TOOLS.includes(FIXTURE), false, "夹具被留在注册表里了");
 
@@ -5166,8 +5166,8 @@ test("[uidField 已彻底删除：契约里只剩 uidOf 一个来源", async () 
     assert.ok(!code.includes("uidField"), `${file} 的代码里还有 uidField`);
   }
   // 注册表自检现在只认 uidOf
-  assert.deepEqual(TOOLS.map((t) => typeof t.uidOf), ["function", "function", "function", "function", "function"],
-    "五家工具都必须声明 uidOf");
+  assert.deepEqual(TOOLS.map((t) => typeof t.uidOf), ["function", "function", "function", "function", "function", "function"],
+    "六家工具都必须声明 uidOf");
   // 少声明 uidOf 要在**模块加载时**就报错（部署时直接失败，而不是第一次建号才炸）。
   // 断言自检里那条判定确实在，别让它被改松。
   const entry = readFileSync("src/tools/index.js", "utf8");
@@ -5201,12 +5201,14 @@ test("[图标内联在 data URI 里，且必须是 PNG", async () => {
   // 256×256 的原图会让每页胖 50 KB（qoder 那张 base64 实测就有 50 KB）。
   // 豆包是官方位图头像（不是扁平原生图标）：10 色会糊成色块，64 色仍有调色板痕迹，
   // 按要求上 RGBA 真彩后单图 11838 字符，故单个上限 8K→13K、总预算 21.4K→31K。
+  // 第 6 家 MiniMax 的官方图是黑底红粉渐变波形，去黑底转 RGBA 真彩后 5290 字符，
+  // 总预算 31K→37K。
   for (const tool of TOOLS) {
     assert.ok(ICONS[tool.id], `${tool.name} 没有图标`);
     assert.ok(ICONS[tool.id].length < 13000, `${tool.name} 的图标 base64 有 ${ICONS[tool.id].length} 字符，太大了`);
   }
   const total = Object.values(ICONS).reduce((s, x) => s + x.length, 0);
-  assert.ok(total < 31000, `五个图标合计 ${total} 字符，超出预算`);
+  assert.ok(total < 37000, `六个图标合计 ${total} 字符，超出预算`);
 
   // 没登记图标的工具回落到空串而不是破图（图标是可选字段，加新工具不必急着配图）
   assert.equal(iconImg({ id: "nope" }), "");
@@ -6271,5 +6273,423 @@ test("[doubao] cron 侧：空配置不再把整个工具跳过", async () => {
     const { summary } = await tickWith(kv, [findTool("doubao")], 45, cst(10));
     assert.equal(planOf(summary, "doubao").skipped, undefined, "空配置不该进 skipped");
     assert.equal(doubaoView(summary).status, "already");
+  } finally { stub.restore(); }
+});
+
+// ═══════════ MiniMax Code ═══════════
+//
+// 凭据是 OAuth Bearer token（mmoat_/mmort_），不是 JWT、没有设备头与验证码。
+// 方言要点：业务码在 base_resp.status_code（HTTP 200 也可能是错）；timezone_id 必填走 query；
+// 今日已领 = is_today && status===3；points 已含 bonus_points 不得相加；
+// claim_result 1=领到、2=已领过；expiresAt 只能由续期响应的 expires_in 自算。
+
+const MM_HOST = "agent.minimax.cn";
+const MM_ACCOUNT_HOST = "account.minimax.cn";
+const MM_STATUS = "GET /minimax-cloud/api/v1/signin/status";
+const MM_CLAIM = "POST /minimax-cloud/api/v1/signin/claim";
+const MM_BALANCE = "GET /minimax-cloud/api/v1/credit/details";
+const MM_TOKEN = "POST /oauth2/token";
+
+function seedMinimax(kv, uid = "main", { expiresAt = String(cst(1000)), access = "mmoat_old-access", refresh = "mmort_old-refresh", config = {} } = {}) {
+  kv.store.set("v1:tool:minimax", JSON.stringify({ timezoneId: "Asia/Shanghai", ...config }));
+  kv.store.set(`v1:acct:minimax:${uid}`, JSON.stringify({
+    label: `MiniMax-${uid}`,
+    cred: { accessToken: access, refreshToken: refresh, uid, ...(expiresAt === null ? {} : { expiresAt }) },
+    createdAt: 1, updatedAt: 1,
+  }));
+  kv.store.set("v1:schedidx:minimax", JSON.stringify({ day: null, entries: {} }));
+  return uid;
+}
+
+const minimaxTick = (kv, now = cst(10)) => tickWith(kv, [findTool("minimax")], 45, now);
+const mmBaseResp = { status_code: 0, status_msg: "ok" };
+const mmStatus = (panel) => ({ payload: { data: panel, base_resp: mmBaseResp } });
+const mmClaimOk = ({ result = 1, points = 800, panel } = {}) => ({
+  payload: {
+    data: { claim_result: result, ...(points === undefined ? {} : { points }), ...(panel === undefined ? {} : { panel }) },
+    base_resp: mmBaseResp,
+  },
+});
+const mmBalanceOk = (rows = [{ remaining_amount: "800.00" }]) => ({ payload: { details: rows, total_count: rows.length, base_resp: mmBaseResp } });
+const mmTokenOk = ({ accessToken = "mmoat_new-access", refreshToken = "mmort_new-refresh", expiresIn = 3600 } = {}) => ({
+  payload: { access_token: accessToken, refresh_token: refreshToken, token_type: "Bearer", expires_in: expiresIn, scope: "agent.default" },
+});
+
+function mmPanel({ scene = 2, todayNo = 1, todayStatus = 2, todayPoints = 800, todayBonus = 400, patch = {} } = {}) {
+  const days = Array.from({ length: 7 }, (_, i) => {
+    const no = i + 1;
+    const base = {
+      day_no: no,
+      points: no === todayNo ? todayPoints : 400,
+      bonus_points: no === todayNo ? todayBonus : 200,
+      status: no < todayNo ? 3 : no === todayNo ? todayStatus : 1,
+      is_today: no === todayNo,
+    };
+    return patch[no] ? { ...base, ...patch[no] } : base;
+  });
+  return { scene, days };
+}
+
+test("[minimax] 请求形状：Bearer 头、timezone_id 走 query、claim 空对象体，积分按 points 记不叠 bonus_points", async () => {
+  const kv = fakeKv();
+  seedMinimax(kv);
+  const stub = stubUpstream({
+    [MM_STATUS]: mmStatus(mmPanel()),
+    [MM_CLAIM]: mmClaimOk({ points: 800 }),
+    [MM_BALANCE]: mmBalanceOk(),
+  });
+  try {
+    const { summary, budget } = await minimaxTick(kv);
+    const view = planOf(summary, "minimax").accounts[0];
+    assert.equal(view.status, "claimed", view.message);
+    assert.equal(view.credits, 800, "points 已含 bonus_points：800+额外400 应记 800，不是 1200");
+    assert.match(view.message, /签到 \+800 积分/);
+    assert.match(view.message, /积分余额 800/);
+    assert.ok(!/1200/.test(view.message), "bonus_points 被重复相加了");
+    assert.equal(stub.seen.length, 3);
+    assert.ok(stub.seen.every((r) => r.host === MM_HOST), "不该发到别的域名");
+    const [status, claim, balance] = stub.seen;
+    assert.equal(status.method, "GET");
+    assert.equal(status.query, "?timezone_id=Asia%2FShanghai", "timezone_id 必须走 query 且按 IANA 编码");
+    assert.equal(status.headers.Authorization, "Bearer mmoat_old-access");
+    assert.equal(status.body, undefined);
+    assert.equal(status.headers["Content-Type"], undefined, "GET 不该带 Content-Type");
+    assert.equal(claim.method, "POST");
+    assert.equal(claim.query, "?timezone_id=Asia%2FShanghai");
+    assert.equal(claim.body, "{}");
+    assert.equal(claim.headers["Content-Type"], "application/json");
+    assert.equal(balance.method, "GET");
+    assert.equal(balance.headers.Authorization, "Bearer mmoat_old-access");
+    assert.equal(budget.used, 3, "常规一轮 状态+领取+余额 = 3 次，预算 4 够用");
+  } finally { stub.restore(); }
+});
+
+test("[minimax] is_today && status=3 才是今日已签：只读状态，不领不发余额", async () => {
+  const kv = fakeKv();
+  seedMinimax(kv);
+  const stub = stubUpstream({
+    [MM_STATUS]: mmStatus(mmPanel({ todayNo: 3, todayStatus: 3, todayPoints: 800 })),
+  });
+  try {
+    const { summary, budget } = await minimaxTick(kv);
+    const view = planOf(summary, "minimax").accounts[0];
+    assert.equal(view.status, "already");
+    assert.equal(view.credits, 0, "already 不该记积分");
+    assert.match(view.message, /今日已签到，今日 \+800 积分（连续 3 天）/);
+    assert.equal(stub.seen.length, 1, "已签到时不该再发 claim 或余额请求");
+    assert.equal(budget.used, 1);
+  } finally { stub.restore(); }
+});
+
+test("[minimax] claim_result=2 是上游判定的已领过：already，不计积分", async () => {
+  const kv = fakeKv();
+  seedMinimax(kv);
+  const stub = stubUpstream({
+    [MM_STATUS]: mmStatus(mmPanel()),
+    [MM_CLAIM]: mmClaimOk({ result: 2, points: 800 }),
+  });
+  try {
+    const { summary } = await minimaxTick(kv);
+    const view = planOf(summary, "minimax").accounts[0];
+    assert.equal(view.status, "already");
+    assert.equal(view.credits, 0, "已领过不是本次领到");
+    assert.match(view.message, /已领过/);
+    assert.ok(!/签到 \+/.test(view.message), `already 不该报「签到 +N」：${view.message}`);
+    assert.equal(stub.seen.filter((r) => r.path.endsWith("/credit/details")).length, 0, "已领过不该再读余额");
+  } finally { stub.restore(); }
+});
+
+test("[minimax] claim_result 缺失/未知/字符串一律不许当成功（HTTP 200 也不行）", async () => {
+  for (const raw of [undefined, 0, 3, "1"]) {
+    const kv = fakeKv();
+    seedMinimax(kv);
+    const data = { points: 800 };
+    if (raw !== undefined) data.claim_result = raw;
+    const stub = stubUpstream({
+      [MM_STATUS]: mmStatus(mmPanel()),
+      [MM_CLAIM]: { payload: { data, base_resp: mmBaseResp } },
+    });
+    try {
+      const { summary } = await minimaxTick(kv);
+      const view = planOf(summary, "minimax").accounts[0];
+      assert.equal(view.status, "error", `claim_result=${JSON.stringify(raw)} 被当成成功：${view.message}`);
+      assert.equal(view.credits, 0);
+      assert.match(view.message, /claim_result/);
+    } finally { stub.restore(); }
+  }
+});
+
+test("[minimax] 领取响应没带 points：退回状态面板的当日 points，不记 0 也不瞎编", async () => {
+  const kv = fakeKv();
+  seedMinimax(kv);
+  const stub = stubUpstream({
+    [MM_STATUS]: mmStatus(mmPanel({ todayPoints: 600, todayBonus: 200 })),
+    [MM_CLAIM]: { payload: { data: { claim_result: 1 }, base_resp: mmBaseResp } },
+    [MM_BALANCE]: mmBalanceOk([{ remaining_amount: "600.00" }]),
+  });
+  try {
+    const { summary } = await minimaxTick(kv);
+    const view = planOf(summary, "minimax").accounts[0];
+    assert.equal(view.status, "claimed");
+    assert.equal(view.credits, 600);
+    assert.match(view.message, /签到 \+600 积分/);
+  } finally { stub.restore(); }
+});
+
+test("[minimax] HTTP 200 + base_resp.status_code 非 0 是业务失败：不领，文案带原因", async () => {
+  const kv = fakeKv();
+  seedMinimax(kv);
+  const stub = stubUpstream({
+    [MM_STATUS]: { payload: { data: mmPanel(), base_resp: { status_code: 1004, status_msg: "invalid timezone_id" } } },
+  });
+  try {
+    const { summary } = await minimaxTick(kv);
+    const view = planOf(summary, "minimax").accounts[0];
+    assert.equal(view.status, "error", "HTTP 200 的业务错误被当成了成功");
+    assert.equal(view.credits, 0);
+    assert.match(view.message, /invalid timezone_id/);
+    assert.match(view.message, /签到时区/, "时区写错要指向「工具配置」里的签到时区，而不是只抛上游原文");
+    assert.equal(stub.seen.length, 1, "状态查询失败后不该再发 claim");
+  } finally { stub.restore(); }
+});
+
+test("[minimax] 面板结构不合规（少一天/重复 day_no/两条 is_today）判 error，不去盲领", async () => {
+  const base = mmPanel();
+  const cases = [
+    ["少一天", { ...base, days: base.days.slice(0, 6) }],
+    ["重复 day_no", { ...base, days: base.days.map((d, i) => (i === 1 ? { ...d, day_no: 1 } : d)) }],
+    ["两条 is_today", { ...base, days: base.days.map((d, i) => (i === 1 ? { ...d, is_today: true } : d)) }],
+  ];
+  for (const [name, panel] of cases) {
+    const kv = fakeKv();
+    seedMinimax(kv);
+    const stub = stubUpstream({ [MM_STATUS]: mmStatus(panel) });
+    try {
+      const { summary } = await minimaxTick(kv);
+      const view = planOf(summary, "minimax").accounts[0];
+      assert.equal(view.status, "error", `${name} 没被判成结构异常：${view.message}`);
+      assert.match(view.message, /结构异常/);
+      assert.equal(stub.seen.filter((r) => r.method === "POST").length, 0, `${name} 时不该去发 claim`);
+    } finally { stub.restore(); }
+  }
+});
+
+test("[minimax] 今日 status=1 尚未开始 → pending；status=4 已停用 → inactive；都不发 claim", async () => {
+  for (const [todayStatus, expected, word] of [[1, "pending", /尚未开始/], [4, "inactive", /未开放/]]) {
+    const kv = fakeKv();
+    seedMinimax(kv);
+    const stub = stubUpstream({ [MM_STATUS]: mmStatus(mmPanel({ todayStatus })) });
+    try {
+      const { summary } = await minimaxTick(kv);
+      const view = planOf(summary, "minimax").accounts[0];
+      assert.equal(view.status, expected, view.message);
+      assert.match(view.message, word);
+      assert.equal(stub.seen.length, 1, "没有可领条目时不该发 claim");
+    } finally { stub.restore(); }
+  }
+});
+
+test("[minimax] 状态 401：强制换票（form-urlencoded 五字段齐全）→ 用新票重读 → 领取成功并写回轮换后的凭据", async () => {
+  const kv = fakeKv();
+  const now = cst(10);
+  seedMinimax(kv, "main", { expiresAt: String(cst(1000)) });
+  let statusCalls = 0;
+  const stub = stubUpstream({
+    [MM_STATUS]: () => {
+      statusCalls += 1;
+      return statusCalls === 1
+        ? { status: 401, payload: { base_resp: { status_code: 1004, status_msg: "unauthorized" } } }
+        : mmStatus(mmPanel());
+    },
+    [MM_TOKEN]: mmTokenOk({ accessToken: "mmoat_after-401", refreshToken: "mmort_after-401", expiresIn: 7200 }),
+    [MM_CLAIM]: mmClaimOk({ points: 800 }),
+    [MM_BALANCE]: mmBalanceOk([{ remaining_amount: "1600.50" }]),
+  });
+  try {
+    const { summary } = await minimaxTick(kv, now);
+    const view = planOf(summary, "minimax").accounts[0];
+    assert.equal(view.status, "claimed", view.message);
+    assert.match(view.message, /积分余额 1600\.5/);
+    const tokenReq = stub.seen.find((r) => r.path === "/oauth2/token");
+    assert.equal(tokenReq.host, MM_ACCOUNT_HOST, "续期打 account.minimax.cn，不是 agent 主站");
+    assert.equal(tokenReq.method, "POST");
+    assert.equal(tokenReq.headers["Content-Type"], "application/x-www-form-urlencoded");
+    assert.equal(tokenReq.headers.Authorization, undefined, "续期请求不该带旧 Bearer");
+    const form = new URLSearchParams(tokenReq.body);
+    assert.equal(form.get("grant_type"), "refresh_token");
+    assert.equal(form.get("refresh_token"), "mmort_old-refresh");
+    assert.equal(form.get("client_id"), "mcode-public");
+    assert.equal(form.get("scope"), "agent.default");
+    assert.equal(form.get("audience"), "agent-backend");
+    assert.deepEqual(stub.seen.map((r) => r.path), [
+      "/minimax-cloud/api/v1/signin/status", "/oauth2/token", "/minimax-cloud/api/v1/signin/status",
+      "/minimax-cloud/api/v1/signin/claim", "/minimax-cloud/api/v1/credit/details",
+    ]);
+    const reads = stub.seen.filter((r) => r.path.endsWith("/signin/status"));
+    assert.equal(reads[0].headers.Authorization, "Bearer mmoat_old-access");
+    assert.equal(reads[1].headers.Authorization, "Bearer mmoat_after-401", "重读必须用新票");
+    const saved = JSON.parse(kv.store.get("v1:acct:minimax:main")).cred;
+    assert.equal(saved.accessToken, "mmoat_after-401");
+    assert.equal(saved.refreshToken, "mmort_after-401", "轮换后的 Refresh Token 必须当场落盘");
+    assert.equal(saved.expiresAt, String(now + 7200), "到期时间由 expires_in 自算（秒）");
+  } finally { stub.restore(); }
+});
+
+test("[minimax] 领取 401：强制换票后立即重领一次，第二次成功照常记账", async () => {
+  const kv = fakeKv();
+  seedMinimax(kv, "main", { expiresAt: String(cst(1000)) });
+  let claimCalls = 0;
+  const stub = stubUpstream({
+    [MM_STATUS]: mmStatus(mmPanel()),
+    [MM_CLAIM]: () => {
+      claimCalls += 1;
+      return claimCalls === 1 ? { status: 401, body: "" } : mmClaimOk({ points: 800 });
+    },
+    [MM_TOKEN]: mmTokenOk({ accessToken: "mmoat_claim-rotated", refreshToken: "mmort_claim-rotated" }),
+    [MM_BALANCE]: mmBalanceOk(),
+  });
+  try {
+    const { summary } = await minimaxTick(kv);
+    const view = planOf(summary, "minimax").accounts[0];
+    assert.equal(view.status, "claimed", view.message);
+    assert.equal(view.credits, 800);
+    assert.equal(claimCalls, 2, "401 后应当场重领一次");
+    assert.equal(stub.seen.filter((r) => r.path === "/oauth2/token").length, 1);
+    assert.equal(JSON.parse(kv.store.get("v1:acct:minimax:main")).cred.refreshToken, "mmort_claim-rotated");
+    const claims = stub.seen.filter((r) => r.path.endsWith("/signin/claim"));
+    assert.equal(claims[0].headers.Authorization, "Bearer mmoat_old-access");
+    assert.equal(claims[1].headers.Authorization, "Bearer mmoat_claim-rotated", "重领必须用换出的新票");
+  } finally { stub.restore(); }
+});
+
+test("[minimax] 到期前 72 小时内主动续期：先换票再打业务接口", async () => {
+  const kv = fakeKv();
+  const now = cst(10);
+  seedMinimax(kv, "main", { expiresAt: String(now + 3600) });
+  const stub = stubUpstream({
+    [MM_TOKEN]: mmTokenOk({ accessToken: "mmoat_proactive", refreshToken: "mmort_proactive", expiresIn: 43200 }),
+    [MM_STATUS]: mmStatus(mmPanel({ todayStatus: 3 })),
+  });
+  try {
+    const { summary } = await minimaxTick(kv, now);
+    const view = planOf(summary, "minimax").accounts[0];
+    assert.equal(view.status, "already");
+    assert.equal(stub.seen[0].path, "/oauth2/token", "快到期时应当先续期再打业务接口");
+    const saved = JSON.parse(kv.store.get("v1:acct:minimax:main")).cred;
+    assert.equal(saved.accessToken, "mmoat_proactive");
+    assert.equal(saved.refreshToken, "mmort_proactive");
+    assert.equal(saved.expiresAt, String(now + 43200));
+  } finally { stub.restore(); }
+});
+
+test("[minimax] refresh 回 invalid_grant（终态）：login_required 且不再拿死票打业务接口", async () => {
+  const kv = fakeKv();
+  seedMinimax(kv, "main", { expiresAt: String(cst(10) - 60) });
+  const stub = stubUpstream({
+    [MM_TOKEN]: { status: 400, payload: { error: "invalid_grant", error_description: "refresh token expired" } },
+  });
+  try {
+    const { summary } = await minimaxTick(kv);
+    const view = planOf(summary, "minimax").accounts[0];
+    assert.equal(view.status, "login_required");
+    assert.match(view.message, /invalid_grant|重新取一次凭据/);
+    assert.equal(stub.seen.length, 1, "续期终态后不该再打业务接口");
+    assert.equal(stub.seen[0].path, "/oauth2/token");
+  } finally { stub.restore(); }
+});
+
+test("[minimax] 续期 5xx 但旧票还没过期：沿用旧票照常签到，不误报登录失效", async () => {
+  const kv = fakeKv();
+  const now = cst(10);
+  seedMinimax(kv, "main", { expiresAt: String(now + 3600) });
+  const stub = stubUpstream({
+    [MM_TOKEN]: { status: 503, body: "upstream down" },
+    [MM_STATUS]: mmStatus(mmPanel()),
+    [MM_CLAIM]: mmClaimOk({ points: 800 }),
+    [MM_BALANCE]: mmBalanceOk(),
+  });
+  try {
+    const { summary } = await minimaxTick(kv, now);
+    const view = planOf(summary, "minimax").accounts[0];
+    assert.equal(view.status, "claimed", `旧票仍有效却被判成登录失效：${view.message}`);
+    const statusReq = stub.seen.find((r) => r.path.endsWith("/signin/status"));
+    assert.equal(statusReq.headers.Authorization, "Bearer mmoat_old-access", "续期抖动时应沿用旧票");
+    assert.equal(stub.seen.filter((r) => r.path === "/oauth2/token").length, 1);
+  } finally { stub.restore(); }
+});
+
+test("[minimax] 没写 expiresAt（首次运行）：顺势续期一次把到期时间补上并落盘", async () => {
+  const kv = fakeKv();
+  const now = cst(10);
+  seedMinimax(kv, "main", { expiresAt: null });
+  const stub = stubUpstream({
+    [MM_TOKEN]: mmTokenOk({ accessToken: "mmoat_first", refreshToken: "mmort_first", expiresIn: 10800 }),
+    [MM_STATUS]: mmStatus(mmPanel({ todayStatus: 3 })),
+  });
+  try {
+    const { summary } = await minimaxTick(kv, now);
+    const view = planOf(summary, "minimax").accounts[0];
+    assert.equal(view.status, "already", view.message);
+    assert.equal(stub.seen.filter((r) => r.path === "/oauth2/token").length, 1);
+    assert.equal(stub.seen.find((r) => r.path.endsWith("/signin/status")).headers.Authorization, "Bearer mmoat_first");
+    const saved = JSON.parse(kv.store.get("v1:acct:minimax:main")).cred;
+    assert.equal(saved.accessToken, "mmoat_first");
+    assert.equal(saved.expiresAt, String(now + 10800), "expires_in 必须自算成秒级 expiresAt");
+  } finally { stub.restore(); }
+});
+
+test("[minimax] 429 归 rate_limited 并进退避（不占当日次数）", async () => {
+  const kv = fakeKv();
+  const now = cst(10);
+  seedMinimax(kv);
+  const stub = stubUpstream({ [MM_STATUS]: { status: 429, body: "" } });
+  try {
+    const { summary } = await minimaxTick(kv, now);
+    const view = planOf(summary, "minimax").accounts[0];
+    assert.equal(view.status, "rate_limited");
+    const entry = schedEntryOf(kv, "minimax", "main");
+    assert.equal(entry.rateStrikes, 1);
+    assert.equal(entry.retryAt, now + 5 * 60, "第一档 5 分钟");
+    assert.equal((await minimaxTick(kv, now + 60)).summary.ran, 0, "退避期内不该排队");
+  } finally { stub.restore(); }
+});
+
+test("[minimax] 「测试」只读状态与余额、不领取；续出的新凭据写回 KV", async () => {
+  const kv = fakeKv();
+  const now = cst(10);
+  seedMinimax(kv, "main", { expiresAt: String(now - 10) });
+  const stub = stubUpstream({
+    [MM_TOKEN]: mmTokenOk({ accessToken: "mmoat_validated", refreshToken: "mmort_validated", expiresIn: 86400 }),
+    [MM_STATUS]: mmStatus(mmPanel({ todayNo: 2, todayStatus: 2, todayPoints: 1000, todayBonus: 500 })),
+    [MM_BALANCE]: mmBalanceOk([{ remaining_amount: "120.00" }]),
+  });
+  try {
+    const view = await validateAccount({
+      env: envFor(kv), budget: makeBudget(45), tool: findTool("minimax"), uid: "main", now,
+    });
+    assert.equal(view.status, "ok", view.message);
+    assert.match(view.message, /今日可领 \+1000 积分/);
+    assert.match(view.message, /连续 1 天/);
+    assert.match(view.message, /积分余额 120/);
+    assert.match(view.message, /新凭据已写回/, "内核该报出写回");
+    assert.equal(stub.seen.filter((r) => r.path.endsWith("/signin/claim")).length, 0, "测试不许发领取");
+    const saved = JSON.parse(kv.store.get("v1:acct:minimax:main")).cred;
+    assert.equal(saved.accessToken, "mmoat_validated", "validate 必须就地改写 cred，不能只靠返回值");
+    assert.equal(saved.refreshToken, "mmort_validated");
+  } finally { stub.restore(); }
+});
+
+test("[minimax] 没保存过工具配置也能跑：签到时区默认 Asia/Shanghai", async () => {
+  const kv = fakeKv();
+  seedMinimax(kv);
+  kv.store.delete("v1:tool:minimax");
+  const stub = stubUpstream({
+    [MM_STATUS]: mmStatus(mmPanel({ todayStatus: 3 })),
+  });
+  try {
+    const { summary } = await minimaxTick(kv);
+    const view = planOf(summary, "minimax").accounts[0];
+    assert.equal(view.status, "already");
+    assert.equal(stub.seen[0].query, "?timezone_id=Asia%2FShanghai", "空配置应回落到 Asia/Shanghai");
   } finally { stub.restore(); }
 });
