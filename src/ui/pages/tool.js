@@ -5,7 +5,7 @@ import { missingConfigFields } from "../../core/scheduler.js";
 import { NEEDS_ACTION, SETTLED } from "../../core/status.js";
 import { TOOLS, visibleTools } from "../../tools/index.js";
 import { link, navHtml, pageShell, stepTone } from "../layout.js";
-import { alertBox, badge, button, emptyState, sectionHead } from "../components.js";
+import { alertBox, badge, button, emptyState, noticeBox, sectionHead } from "../components.js";
 import { iconImg } from "../icons.js";
 import { renderTutorial } from "../tutorials.js";
 import { renderForm } from "../forms.js";
@@ -129,6 +129,7 @@ export function renderAccountForm({ pwd, tool, fields, values, existing, errors,
     title,
     nav: navHtml(pwd, `tool:${tool.id}`, visibleTools(TOOLS)),
     body: `${flash ? alertBox(flash.kind, escapeHtml(flash.text)) : ""}
+      ${noticeBox(tool.notice)}
       ${sectionHead(title, `字段来自 ${escapeHtml(tool.name)} 的声明，界面不认具体工具`)}
       ${renderTutorial(tool)}
       <div class="split">

@@ -73,6 +73,13 @@ h2{margin:0;font-size:17px;font-weight:650;letter-spacing:-.2px}
 .alert.info{background:var(--info-bg);color:var(--info)}
 .alert svg{flex:none;margin-top:1px}
 .alert a{color:inherit;text-decoration:underline}
+.notice{display:flex;gap:10px;align-items:flex-start;padding:14px 16px;border-radius:var(--radius-sm);
+  border:1px solid var(--warn);border-left:6px solid var(--warn);font-size:14px;line-height:1.55}
+.notice.warn{background:var(--warn-bg);color:var(--warn)}
+.notice.bad{background:var(--bad-bg);color:var(--bad);border-color:var(--bad)}
+.notice.info{background:var(--info-bg);color:var(--info);border-color:var(--info)}
+.notice svg{flex:none;margin-top:3px}
+.notice-t{font-weight:700;font-size:15px;margin-bottom:2px}
 .badge{display:inline-flex;align-items:center;gap:5px;padding:2.5px 8px 2.5px 6px;border-radius:7px;
   font-size:12px;font-weight:600;white-space:nowrap;line-height:1.5}
 .badge svg{width:12px;height:12px;flex:none}

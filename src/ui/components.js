@@ -27,6 +27,16 @@ export function alertBox(kind, html) {
   return `<div class="alert ${map[kind] || "info"}">${glyph(icon, 14)}<span>${html}</span></div>`;
 }
 
+// 工具声明的醒目提示（新增账号页顶部）：比 alertBox 更大、左边一条粗色带。
+// 内容是工具自己写的普通文本，这里统一转义。
+export function noticeBox(notice) {
+  if (!notice) return "";
+  const kind = ["bad", "warn", "info"].includes(notice.kind) ? notice.kind : "warn";
+  const icon = kind === "info" ? "g-clock" : "g-tri";
+  const title = notice.title ? `<div class="notice-t">${escapeHtml(notice.title)}</div>` : "";
+  return `<div class="notice ${kind}" role="alert">${glyph(icon, 18)}<div>${title}<div>${escapeHtml(notice.text || "")}</div></div></div>`;
+}
+
 export function sectionHead(title, sub, rightHtml) {
   return `<div class="h"><h2>${escapeHtml(title)}</h2>${sub ? `<span class="sub">${escapeHtml(sub)}</span>` : ""}`
     + `${rightHtml ? `<span class="spacer"></span>${rightHtml}` : ""}</div>`;

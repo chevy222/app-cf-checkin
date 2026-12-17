@@ -6285,6 +6285,25 @@ test("[doubao] cron 侧：空配置不再把整个工具跳过", async () => {
   } finally { stub.restore(); }
 });
 
+test("[qoder] 新增账号页顶部有醒目的订阅门槛提示（只此一家），且排在教程与表单之前", async () => {
+  const env = envFor(fakeKv());
+  const page = await authed("/account/new?tool=qoder", env);
+  assert.equal(page.status, 200);
+  assert.match(page.text, /class="notice warn"/, "缺少醒目的提示框");
+  assert.match(page.text, /Qoder 现在要订阅账号才能签到领取积分/, "提示标题丢了订阅门槛");
+  assert.match(page.text, /免费账号填好凭据也领不到积分/, "提示正文要说清后果");
+  const noticeAt = page.text.indexOf('class="notice warn"');
+  const tutboxAt = page.text.indexOf('class="tutbox"');
+  assert.ok(noticeAt >= 0 && tutboxAt >= 0 && noticeAt < tutboxAt, "提示要放在教程与表单之前，别被长教程挤到看不见");
+  // 界面不认具体工具：别家的新增账号页不该冒出这条提示
+  for (const id of ["minimax", "trae", "workbuddy"]) {
+    const other = await authed(`/account/new?tool=${id}`, env);
+    assert.equal(other.status, 200);
+    assert.ok(!other.text.includes('class="notice'), `${id} 的新增账号页不该有这条提示`);
+    assert.ok(!other.text.includes("需要订阅") && !other.text.includes("要订阅账号"), `${id} 的新增账号页串进了订阅提示`);
+  }
+});
+
 test("[doubao] 界面隐藏但代码/注册表保留：导航、首页、说明、日志筛选都不见它", async () => {
   const kv = fakeKv();
   const env = envFor(kv);

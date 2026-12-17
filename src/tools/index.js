@@ -46,6 +46,12 @@ export function checkToolContract(tool) {
   }
   // hidden 只影响界面清单是否露出（见 visibleTools）；写错类型会让过滤结果静默失真
   if (tool.hidden !== undefined && typeof tool.hidden !== "boolean") bad("hidden 只能是布尔值");
+  // notice 是新增账号页顶部的醒目提示：kind 只认三档配色，text 必填
+  if (tool.notice !== undefined) {
+    if (!tool.notice || typeof tool.notice !== "object") bad("notice 必须是对象");
+    if (!["bad", "warn", "info"].includes(tool.notice.kind || "warn")) bad("notice.kind 只能是 bad / warn / info");
+    if (typeof tool.notice.text !== "string" || !tool.notice.text.trim()) bad("notice 必须声明非空 text");
+  }
 }
 
 for (const tool of REGISTERED) checkToolContract(tool);
