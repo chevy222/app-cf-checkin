@@ -15,11 +15,17 @@ export function configComplete(tool, config) {
   return missingConfigFields(tool, config).length === 0;
 }
 
-function cstHour(sec) {
-  return new Date((sec + CST_OFFSET) * 1000).getUTCHours();
+function cstMinuteOfDay(sec) {
+  const d = new Date((sec + CST_OFFSET) * 1000);
+  return d.getUTCHours() * 60 + d.getUTCMinutes();
 }
 
-export const dayOf = (tool, sec) => logicalDay(tool.schedule.resetHour, sec);
+function notBeforeMinuteOfDay(schedule) {
+  return (Number(schedule.notBeforeHour) || 0) * 60 + (Number(schedule.notBeforeMinute) || 0);
+}
+
+export const dayOf = (tool, sec) =>
+  logicalDay(tool.schedule.resetHour, sec, tool.schedule.resetMinute);
 
 // 四道 AND 闸。缺任何一条都会导致重复领取或白烧配额，所以判定全部集中在这里，工具不许自己判断。
 //
@@ -28,7 +34,7 @@ export const dayOf = (tool, sec) => logicalDay(tool.schedule.resetHour, sec);
 // 判定时无需额外读进度键（那会多花子请求）。
 export function isDue(tool, entry, day, now) {
   const schedule = tool.schedule;
-  if (cstHour(now) < (schedule.notBeforeHour ?? 0)) return false;
+  if (cstMinuteOfDay(now) < notBeforeMinuteOfDay(schedule)) return false;
 
   const sched = schedOf(entry);
   if (sched.lastStatusDate === day && SETTLED.has(sched.lastStatus)) return false;

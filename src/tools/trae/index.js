@@ -65,8 +65,12 @@ export default {
   uidOf: (ctx) => api.uidFromToken(ctx),
 
   schedule: {
-    resetHour: 0,          // 上游按北京零点判"今天签没签"
-    notBeforeHour: 0,      // 零点第一轮就跑，越早领越好
+    // 上游按北京零点判"今天签没签"，但零点整上游频控很紧，实测常回 Too Many Requests；
+    // 本地日界延到 00:10，00:00–00:09 仍算前一天且不排队，避开零点整那波请求。
+    resetHour: 0,
+    resetMinute: 10,
+    notBeforeHour: 0,
+    notBeforeMinute: 10,
     minIntervalSec: 1800,
     // 每天最多尝试 3 次 = 首跑 + 2 次重试；用尽那一轮内核在消息尾巴补「今日重试结束」。
     // 限频（9074）不占这个额度 —— 它走下面的退避阶梯，别被 3 次闸掐死。

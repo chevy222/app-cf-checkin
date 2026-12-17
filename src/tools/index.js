@@ -30,6 +30,12 @@ export function checkToolContract(tool) {
   // TypeError（"读取 undefined 的 backoff"），把"你没声明 schedule"这条真正的信息盖掉。
   if (!tool.schedule) bad("必须声明 schedule");
   if (!Array.isArray(tool.schedule.backoff)) bad("schedule.backoff 必须是数组");
+  for (const key of ["resetMinute", "notBeforeMinute"]) {
+    const minute = tool.schedule[key];
+    if (minute !== undefined && (!Number.isInteger(minute) || minute < 0 || minute > 59)) {
+      bad(`schedule.${key} 必须是 0–59 的整数`);
+    }
+  }
   if (!Array.isArray(tool.creds)) bad("必须声明 creds 数组");
   // 出口白名单必须是非空数组：trackedFetch 在它为空时**拒绝一切出站请求**（fail-closed，
   // 见 budget.js）。少了这条自检，忘记写 hosts 的工具会一路通过部署与全部测试，

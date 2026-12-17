@@ -6,6 +6,9 @@ import { iconImg } from "../icons.js";
 import { isOff } from "../../core/flags.js";
 import { NEEDS_ACTION, SETTLED } from "../../core/status.js";
 
+const clockHM = (hour = 0, minute = 0) =>
+  `${String(hour ?? 0).padStart(2, "0")}:${String(minute ?? 0).padStart(2, "0")}`;
+
 // 开关是个 POST 表单而不是链接：全站状态变更都走 POST，页面里没有一行 JS。
 //
 // 拨杆是个提交按钮而不是 checkbox：checkbox 点了只会打勾、不会提交表单，
@@ -55,7 +58,7 @@ export function renderHome({ pwd, tools, counts, sched = {}, runs = [], flash, f
       <div class="bd">
         <div class="prog">${segments}<span class="n">${done}/${uids.length || counts[tool.id] || 0} 今日完成</span></div>
         ${cardLine("最后结果", last ? `${badge(last.meta && last.meta.status)} <span class="dim">${escapeHtml(fmtCST(Math.floor(last.at / 1000)))}</span>` : '<span class="dim">—</span>')}
-        ${cardLine("日界", `每天 ${escapeHtml(String(tool.schedule.resetHour))}:00 翻日 · ${escapeHtml(String(tool.schedule.notBeforeHour))}:00 起可执行`)}
+        ${cardLine("日界", `每天 ${escapeHtml(clockHM(tool.schedule.resetHour, tool.schedule.resetMinute))} 翻日 · ${escapeHtml(clockHM(tool.schedule.notBeforeHour, tool.schedule.notBeforeMinute))} 起可执行`)}
         ${uids.length || counts[tool.id] ? "" : cardLine("需要处理", `<a href="${escapeHtml(link(`/tool/${tool.id}`, pwd))}">还没有账号，去添加 ›</a>`)}
         ${stuck.length ? cardLine("需要处理", `${stuck.length} 个账号${off ? "（停用中，恢复后仍要处理）" : ""}`) : ""}
         <div class="kv kv-row"><span class="k">开关</span><span class="v">${toggleForm(pwd, tool, off)}</span></div>

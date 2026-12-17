@@ -22,10 +22,11 @@ export function fmtCSTSec(sec) {
   return new Date((sec + CST_OFFSET) * 1000).toISOString().replace("T", " ").slice(0, 19);
 }
 
-// 重置在 H 点的工具：把时刻往前推 H 小时再取北京日期，即得当前生效的那个逻辑日。
-// resetHour=0 时退化成纯北京日期。工具不许自己算「今天」，一律用内核注入的值。
-export function logicalDay(resetHour, sec) {
-  return cstDate(sec - (Number(resetHour) || 0) * 3600);
+// 重置在 H 点 M 分的工具：把时刻往前推 H 小时 M 分钟再取北京日期，即得当前生效的逻辑日。
+// resetHour=resetMinute=0 时退化成纯北京日期。工具不许自己算「今天」，一律用内核注入的值。
+export function logicalDay(resetHour, sec, resetMinute = 0) {
+  const offset = (Number(resetHour) || 0) * 3600 + (Number(resetMinute) || 0) * 60;
+  return cstDate(sec - offset);
 }
 
 // 上游的时间窗字段是带偏移的 ISO 串（"2026-10-10T23:59:00+08:00"），

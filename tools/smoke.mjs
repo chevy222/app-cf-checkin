@@ -2606,15 +2606,32 @@ test("[schedule] resetHour 填错的后果：日界决定「今天已领」的�
 
   // 三家的实际取值：Qoder 跟着上游活动窗口，另两家跟北京零点
   assert.equal(findTool("qoder").schedule.resetHour, 10, "Qoder 的日界是 10 点");
-  assert.equal(findTool("trae").schedule.resetHour, 0, "Trae 的日界是 0 点");
+  assert.equal(findTool("trae").schedule.resetHour, 0, "Trae 的日界是 0 点 10 分");
+  assert.equal(findTool("trae").schedule.resetMinute, 10, "Trae 的日界是 0 点 10 分");
   assert.equal(findTool("workbuddy").schedule.resetHour, 0, "WorkBuddy 的日界是 0 点");
+  assert.equal(findTool("workbuddy").schedule.resetMinute, undefined, "WorkBuddy 不加分钟偏移");
   // 日界与"最早几点跑"是两个旋钮，不能互相顶替：
   // Qoder 的 notBeforeHour 必须不早于 resetHour，否则 10 点前会白打并烧掉 pending 机会
   assert.ok(findTool("qoder").schedule.notBeforeHour >= findTool("qoder").schedule.resetHour,
     "Qoder 的 notBeforeHour 不该早于 resetHour");
   assert.equal(findTool("qoder").schedule.notBeforeHour, 10, "Qoder 10 点之前打只是白烧子请求");
   assert.equal(findTool("trae").schedule.notBeforeHour, 0, "Trae 零点第一轮就跑");
+  assert.equal(findTool("trae").schedule.notBeforeMinute, 10, "Trae 零点整不跑，00:10 才开闸");
   assert.equal(findTool("workbuddy").schedule.notBeforeHour, 0, "WorkBuddy 零点第一轮就跑");
+
+  // Trae 零点整上游频控紧（Too Many Requests），日界与开闸都挪到 00:10：
+  // 00:00–00:09 仍属于前一天，且新账号也过不了 notBefore 闸；00:10 才到期。
+  const trae = findTool("trae");
+  const yesterday = cstDate(cst(0, 0) - 60);
+  const settledYesterday = { lastStatus: "claimed", lastStatusDate: yesterday, lastAt: cst(0, 0) - 3600, attempts: 1, attemptsDate: yesterday };
+  assert.equal(dayOf(trae, cst(0, 9)), yesterday, "00:09 仍算前一天");
+  assert.equal(dayOf(trae, cst(0, 10)), cstDate(cst(0, 10)), "00:10 才翻到新的一天");
+  assert.equal(isDue(trae, settledYesterday, dayOf(trae, cst(0, 0)), cst(0, 0)), false,
+    "00:00 仍算前一天，不应重跑");
+  assert.equal(isDue(trae, schedOf(), dayOf(trae, cst(0, 5)), cst(0, 5)), false,
+    "00:05 即使前一天没跑，也不该在 notBefore 00:10 前打上游");
+  assert.equal(isDue(trae, settledYesterday, dayOf(trae, cst(0, 10)), cst(0, 10)), true,
+    "00:10 翻日且开闸，该跑新一天");
 });
 
 // ═══════════ 69 云 ═══════════
