@@ -1,7 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import worker from "../src/index.js";
-import { TOOLS, findTool, checkToolContract } from "../src/tools/index.js";
+import { TOOLS, findTool, checkToolContract, visibleTools } from "../src/tools/index.js";
 import { maskSecret } from "../src/core/text.js";
 import { coerceFields, saveAccount, schedOf, commitSchedEntries, loadSchedIndex } from "../src/core/accounts.js";
 import { listUids } from "../src/core/store.js";
@@ -1021,10 +1021,15 @@ fixtureTest("[P2] 无关路由上的 ?tool= 不参与校验", async () => {
   assert.equal((await authed("/account/new?tool=fix", env)).status, 200);
 });
 
-fixtureTest("[P2] 工具页导航列出全部已注册工具", async () => {
+fixtureTest("[P2] 工具页导航只列可见工具：hidden 的工具不占导航", async () => {
   const env = envFor(fakeKv());
   const page = await authed("/tool/fix", env);
-  for (const tool of TOOLS) assert.ok(page.text.includes(tool.name), `${tool.name} 不在导航里`);
+  // 夹具是运行时注入的，TOOLS 里此刻还多了 fix；visibleTools 按当前 TOOLS 现场过滤
+  for (const tool of visibleTools()) assert.ok(page.text.includes(tool.name), `${tool.name} 不在导航里`);
+  for (const tool of TOOLS.filter((t) => t.hidden)) {
+    assert.ok(!page.text.includes(tool.name), `hidden 工具「${tool.name}」不该出现在导航里`);
+    assert.ok(!page.text.includes(`/tool/${tool.id}`), `hidden 工具「${tool.name}」的链接不该出现在导航里`);
+  }
 });
 
 test("[P2] TOOLS 按 order 排序，且注册表拒绝保留字字段", () => {
@@ -5217,8 +5222,12 @@ test("[图标内联在 data URI 里，且必须是 PNG", async () => {
   const kv = fakeKv(); const env = envFor(kv);
   await createAccount(env, kv);
   const home = await authed("/", env);
-  for (const tool of TOOLS) {
+  for (const tool of visibleTools()) {
     assert.ok(home.text.includes(ICONS[tool.id]), `${tool.name} 的图标没渲染到首页`);
+  }
+  // hidden 的工具连图标也不该在首页露出（图标仍在 ICONS 里、预算照算）
+  for (const tool of TOOLS.filter((t) => t.hidden)) {
+    assert.ok(!home.text.includes(ICONS[tool.id]), `hidden 工具「${tool.name}」的图标不该渲染到首页`);
   }
   assert.match(home.text, /<img class="ico" src="data:image\/png;base64,/, "首页该有图标的 img 标签");
   const help = await authed("/help", env);
@@ -6274,6 +6283,48 @@ test("[doubao] cron 侧：空配置不再把整个工具跳过", async () => {
     assert.equal(planOf(summary, "doubao").skipped, undefined, "空配置不该进 skipped");
     assert.equal(doubaoView(summary).status, "already");
   } finally { stub.restore(); }
+});
+
+test("[doubao] 界面隐藏但代码/注册表保留：导航、首页、说明、日志筛选都不见它", async () => {
+  const kv = fakeKv();
+  const env = envFor(kv);
+  const tool = findTool("doubao");
+  assert.ok(tool, "豆包工作不能从注册表删掉 —— 只是界面暂时隐藏");
+  assert.equal(tool.hidden, true, "豆包工作该带 hidden 标记");
+  assert.equal(visibleTools().some((t) => t.id === "doubao"), false, "可见工具清单里不该有豆包工作");
+  assert.equal(visibleTools().some((t) => t.id === "minimax"), true, "MiniMax 该照常可见");
+
+  // 首页：没有豆包卡片，也没有指向它的链接；别家照常
+  const home = await authed("/", env);
+  assert.equal(home.status, 200);
+  assert.ok(!home.text.includes("豆包工作"), "首页卡片/导航不该出现豆包工作");
+  assert.ok(!home.text.includes("/tool/doubao"), "首页不该有豆包工作的链接");
+  assert.ok(home.text.includes("/tool/minimax"), "MiniMax 卡片该在首页");
+  assert.ok(home.text.includes("/tool/qoder"), "Qoder 卡片该在首页");
+
+  // 说明页的「已注册的工具」清单也不列它
+  const help = await authed("/help", env);
+  assert.ok(!help.text.includes("豆包工作"), "说明页工具清单不该出现豆包工作");
+  assert.ok(help.text.includes("MiniMax Code"), "说明页该列出 MiniMax Code");
+  assert.ok(!help.text.includes("doubao"), "说明页不该露出豆包工作的 id");
+
+  // 运行日志：筛选栏没有豆包按钮；「全部」列表也不显示豆包旧日志（别家照常）
+  kv.store.set("v1:run:doubao:0000000000123:u1", "{}");
+  kv.store.set("v1:run:qoder:0000000000124:u1", "{}");
+  const runs = await authed("/runs", env);
+  assert.ok(runs.text.includes("qoder/u1"), "别家日志该照常显示");
+  assert.ok(!runs.text.includes("doubao/u1"), "豆包旧日志不该出现在「全部」列表");
+  assert.ok(!runs.text.includes("/runs?tool=doubao"), "筛选栏不该有豆包按钮");
+
+  // 直接 URL 仍在：隐藏 ≠ 删除或停用，旧书签 / 配置页照常能开
+  assert.equal((await authed("/tool/doubao", env)).status, 200, "直接打开工具页该仍然可用");
+  assert.equal((await authed("/tool/doubao/settings", env)).status, 200, "配置页该仍然可用");
+
+  // /api/state 是给外部看板的注册表事实，仍列出全量（只加 hidden 标记，不删条目）
+  const state = JSON.parse((await authed("/api/state", env)).text);
+  const entry = state.tools.find((t) => t.id === "doubao");
+  assert.ok(entry, "/api/state 仍应列出注册表中的豆包工作");
+  assert.equal(entry.hidden, true, "/api/state 该标出它只是界面隐藏");
 });
 
 // ═══════════ MiniMax Code ═══════════

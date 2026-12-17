@@ -44,11 +44,20 @@ export function checkToolContract(tool) {
   if ([...tool.config || [], ...tool.creds].some((f) => f.key === "pwd" || f.key === "label")) {
     bad("字段 key 不得使用保留字 pwd / label");
   }
+  // hidden 只影响界面清单是否露出（见 visibleTools）；写错类型会让过滤结果静默失真
+  if (tool.hidden !== undefined && typeof tool.hidden !== "boolean") bad("hidden 只能是布尔值");
 }
 
 for (const tool of REGISTERED) checkToolContract(tool);
 
 export const TOOLS = [...REGISTERED].sort((a, b) => (a.order ?? 0) - (b.order ?? 0));
+
+// 界面可见工具：hidden: true 的工具仍留在 TOOLS 里（注册表、调度、已有数据与
+// 直接 URL 照旧），只是不占导航、首页卡片、说明页清单与日志筛选栏。
+// 返回新数组而不是在加载时拍一张快照 —— 测试夹具是运行时注入 TOOLS 的。
+export function visibleTools(tools = TOOLS) {
+  return tools.filter((tool) => !tool.hidden);
+}
 
 export function findTool(id) {
   const wanted = String(id ?? "");

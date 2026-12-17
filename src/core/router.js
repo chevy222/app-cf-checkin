@@ -5,7 +5,7 @@ import { CLEAR_BUDGET, clearRunLog, isRunKey, listRunLog, readRunLog, readTrace,
 import { truncate } from "./text.js";
 import { trackedFetch } from "./budget.js";
 import { htmlRes, jsonRes, redirectRes } from "./http.js";
-import { findTool, TOOLS } from "../tools/index.js";
+import { findTool, TOOLS, visibleTools } from "../tools/index.js";
 import { link } from "../ui/layout.js";
 import { renderHome } from "../ui/pages/home.js";
 import { renderHelp } from "../ui/pages/help.js";
@@ -70,15 +70,17 @@ async function schedMap(env, toolId) {
 }
 
 async function homePage(env, pwd, flash) {
+  // 界面只看得到可见工具：hidden 的不读它的账号计数/调度索引，也不进最近运行流
+  const tools = visibleTools();
   const counts = {};
   const sched = {};
-  for (const tool of TOOLS) {
+  for (const tool of tools) {
     counts[tool.id] = await countAccounts(env, tool.id);
     sched[tool.id] = await schedMap(env, tool.id);
   }
   const flags = await loadFlags(env);
-  const runs = await listRunLog(env, { limit: 12, toolIds: TOOLS.map((t) => t.id) });
-  return htmlRes(renderHome({ pwd, tools: TOOLS, counts, sched, runs, flash, flags }));
+  const runs = await listRunLog(env, { limit: 12, toolIds: tools.map((t) => t.id) });
+  return htmlRes(renderHome({ pwd, tools, counts, sched, runs, flash, flags }));
 }
 
 async function toolPage(env, pwd, tool, flash) {
@@ -92,13 +94,14 @@ async function runsPage(ctx) {
   const wanted = ctx.url.searchParams.get("tool");
   const toolId = wanted && wanted !== "all" ? wanted : null;
   // 不带 toolId 时要按注册表逐个工具取一页再归并（logs.js 里解释了为什么不能扫全量）
-  const entries = await listRunLog(ctx.env, { limit: 30, toolId, toolIds: TOOLS.map((t) => t.id) });
-  return htmlRes(renderRuns({ pwd: ctx.pwd, tools: TOOLS, entries, active: { tool: toolId || "" }, flash: ctx.flash }));
+  const tools = visibleTools();
+  const entries = await listRunLog(ctx.env, { limit: 30, toolId, toolIds: tools.map((t) => t.id) });
+  return htmlRes(renderRuns({ pwd: ctx.pwd, tools, entries, active: { tool: toolId || "" }, flash: ctx.flash }));
 }
 
 async function runDetailPage(ctx, key) {
   const entry = await readRunLog(ctx.env, key);
-  return htmlRes(renderRunDetail({ pwd: ctx.pwd, tools: TOOLS, entry, key, missing: !entry }));
+  return htmlRes(renderRunDetail({ pwd: ctx.pwd, tools: visibleTools(), entry, key, missing: !entry }));
 }
 
 // 请求记录页：键由日志键**换前缀**推出来（两把键同构），所以这里只读 1 个键 ——
@@ -107,7 +110,7 @@ async function runTracePage(ctx, key) {
   const logKey = String(key ?? "");
   const usable = isRunKey(logKey) && !logKey.includes("..");
   const trace = usable ? await readTrace(ctx.env, traceKeyOf(logKey)) : null;
-  return htmlRes(renderTrace({ pwd: ctx.pwd, tools: TOOLS, key: logKey, trace, missing: !trace }));
+  return htmlRes(renderTrace({ pwd: ctx.pwd, tools: visibleTools(), key: logKey, trace, missing: !trace }));
 }
 
 // 清空日志的确认页。GET 只读，不改世界 —— 破坏性操作的入口页必须是 GET，
@@ -115,7 +118,7 @@ async function runTracePage(ctx, key) {
 async function runsClearPage(ctx, tool) {
   // 只读工具自己的那一页来估个数：清空范围与列表筛选范围一致，用户能对上数
   const entries = await listRunLog(ctx.env, { limit: 30, toolId: tool.id, toolIds: [] });
-  return htmlRes(renderRunsClearConfirm({ pwd: ctx.pwd, tools: TOOLS, tool, count: entries.length }));
+  return htmlRes(renderRunsClearConfirm({ pwd: ctx.pwd, tools: visibleTools(), tool, count: entries.length }));
 }
 
 // 删除走 POST：GET 不该改变世界。执行完重定向回该工具的日志页，
@@ -339,7 +342,7 @@ async function apiState(env, budget) {
     budget: budget ? { used: budget.used, limit: budget.limit, left: budget.left() } : null,
     tools: TOOLS.map((tool) => ({
       id: tool.id, name: tool.name, steps: tool.steps.length, accounts: counts[tool.id],
-      off: isOff(flags, tool.id),
+      off: isOff(flags, tool.id), hidden: Boolean(tool.hidden),
     })),
   });
 }
@@ -360,7 +363,7 @@ const NO_TOOL_ROUTES = new Set([RUN_DETAIL, RUN_TRACE]);
 
 const ROUTES = [
   ["GET", /^\/$/, (ctx) => homePage(ctx.env, ctx.pwd, ctx.flash)],
-  ["GET", /^\/help$/, (ctx) => htmlRes(renderHelp({ pwd: ctx.pwd, tools: TOOLS }))],
+  ["GET", /^\/help$/, (ctx) => htmlRes(renderHelp({ pwd: ctx.pwd, tools: visibleTools() }))],
   ["GET", /^\/runs$/, (ctx) => runsPage(ctx)],
   // 路径必须是 /runs/<tool>/clear 而不是 /runs/clear：捕获组里的 tool 才会过注册表校验。
   // 也因此不会与 RUN_DETAIL（/runs/([^/]+)$）抢路由 —— 后者只匹配单段。

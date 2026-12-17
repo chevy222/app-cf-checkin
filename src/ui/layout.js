@@ -392,6 +392,7 @@ export function pageShell({ title, pwd, nav = "", body }) {
 
 export function navHtml(pwd, active, tools) {
   const item = (href, text, key) => `<a class="${key === active ? "on" : ""}" href="${escapeHtml(href)}">${escapeHtml(text)}</a>`;
-  const links = tools.map((tool) => item(link(`/tool/${tool.id}`, pwd), tool.name, `tool:${tool.id}`));
+  // hidden 的工具不占导航：调用方即使递进全量注册表，这里也再筛一遍
+  const links = tools.filter((tool) => !tool.hidden).map((tool) => item(link(`/tool/${tool.id}`, pwd), tool.name, `tool:${tool.id}`));
   return item(link("/", pwd), "总览", "home") + links.join("") + item(link("/help", pwd), "说明", "help");
 }

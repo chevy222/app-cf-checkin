@@ -3,7 +3,7 @@ import { fmtCST } from "../../core/time.js";
 import { isOff } from "../../core/flags.js";
 import { missingConfigFields } from "../../core/scheduler.js";
 import { NEEDS_ACTION, SETTLED } from "../../core/status.js";
-import { TOOLS } from "../../tools/index.js";
+import { TOOLS, visibleTools } from "../../tools/index.js";
 import { link, navHtml, pageShell, stepTone } from "../layout.js";
 import { alertBox, badge, button, emptyState, sectionHead } from "../components.js";
 import { iconImg } from "../icons.js";
@@ -100,7 +100,7 @@ export function renderTool({ pwd, tool, accounts, total, sched = {}, flash, flag
 
   return pageShell({
     title: tool.name,
-    nav: navHtml(pwd, `tool:${tool.id}`, TOOLS),
+    nav: navHtml(pwd, `tool:${tool.id}`, visibleTools(TOOLS)),
     body: `${flash ? alertBox(flash.kind, escapeHtml(flash.text)) : ""}
       ${off ? alertBox("warn", `<b>${escapeHtml(tool.name)} 已停用。</b>不参与调度（cron 与手动执行都跳过），账号、凭据与当天进度全部原样保留；重新打开后从停下的那一步接着做。${stuckAll.length ? `当前有 ${stuckAll.length} 个账号处于失败或需重新登录状态，恢复后仍要处理。` : ""}`) : ""}
       ${needsAttention.length ? `<div class="card">${alertBox("bad", `<b>${needsAttention.length} 个账号需要你处理：</b>${escapeHtml(needsAttention.map((a) => a.label || a.uid).join("、"))} —— 自动重试治不好这一类，要么重新录入凭据，要么删掉重建。`)}</div>` : ""}
@@ -127,7 +127,7 @@ export function renderAccountForm({ pwd, tool, fields, values, existing, errors,
 
   return pageShell({
     title,
-    nav: navHtml(pwd, `tool:${tool.id}`, TOOLS),
+    nav: navHtml(pwd, `tool:${tool.id}`, visibleTools(TOOLS)),
     body: `${flash ? alertBox(flash.kind, escapeHtml(flash.text)) : ""}
       ${sectionHead(title, `字段来自 ${escapeHtml(tool.name)} 的声明，界面不认具体工具`)}
       ${renderTutorial(tool)}
@@ -153,7 +153,7 @@ export function renderToolConfig({ pwd, tool, values, errors, flash }) {
 
   return pageShell({
     title: `${tool.name} · 工具配置`,
-    nav: navHtml(pwd, `tool:${tool.id}`, TOOLS),
+    nav: navHtml(pwd, `tool:${tool.id}`, visibleTools(TOOLS)),
     body: `${flash ? alertBox(flash.kind, escapeHtml(flash.text)) : ""}
       ${sectionHead(`${tool.name} · 工具配置`)}
       ${missing.length
