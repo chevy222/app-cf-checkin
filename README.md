@@ -565,7 +565,7 @@ Write-Host "=================================" -ForegroundColor Cyan
 
 ### MiniMax Code
 
-凭据是 OAuth 令牌（Access Token 以 `mmoat_` 开头、Refresh Token 以 `mmort_` 开头），不是 Cookie 也不是 JWT；没有设备头、签名或验证码。
+凭据是 OAuth 令牌（Access Token 以 `mmoat_` 开头、Refresh Token 以 `mmort_` 开头），不是 Cookie 也不是 JWT；没有验证码。业务接口会自动带上网关要求的 `x-timestamp` / `x-signature`，无需额外配置。
 令牌解不出账号标识与到期时间：账号标识自己起一个固定代号（如 `main`），到期时间由首次运行 /「测试」续期时按 `expires_in` 写回。
 
 **第 1 步 · 跑设备码登录脚本**（Node 18+）。「新增账号」页左侧教程里有整段可复制的 `minimax-login.mjs`：运行后打开它打印的授权链接、登录 MiniMax 账号并确认，终端会打印 `Access Token` 与 `Refresh Token`。

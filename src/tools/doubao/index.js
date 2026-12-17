@@ -166,12 +166,12 @@ export default {
   hosts: api.doubaoHosts,
 
   // 典型 3 次：detail 1 + report 1 + checkin 1；detail 签名回退、签到未确认再复核
-  // 各会多 1 次。声明 5 留余量，单轮预算 45 足够。
+  // 各会多 1 次，最坏是 2 + 1 + 1 + 2 = 6，所以 cost 必须声明 6（低估会让预算闸失真）。
   steps: [
     {
       id: "checkin",
       label: "每日签到",
-      cost: 5,
+      cost: 6,
       async run(ctx) {
         const group = String((ctx.config || {}).campaignGroup || "").trim() || GROUP_FALLBACK;
 

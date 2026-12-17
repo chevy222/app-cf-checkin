@@ -201,18 +201,41 @@ async function refresh(ctx) {
     // 两者都归到"没有可用的 Refresh Token"的话，存着加密票的账号会被引去检查
     // refresh token 那一栏，而真正的原因是整个凭据都是新版加密格式。
     if (isEncrypted(stored)) {
-      return { error: "Refresh Token 是新版桌面端的加密格式（$wbEncrypted），本平台解不开；请用旧版客户端重新取值粘贴" };
+      return { error: "Refresh Token 是新版桌面端的加密格式（$wbEncrypted），本平台解不开；请用旧版客户端重新取值粘贴", authFailed: true };
     }
-    return { error: "没有可用的 Refresh Token" };
+    return { error: "没有可用的 Refresh Token", authFailed: true };
   }
-  const result = await call(ctx, REFRESH, {
-    auth: false,
-    extraHeaders: { "X-Refresh-Token": raw, "X-Auth-Refresh-Source": "plugin" },
-    body: {},
-  });
+  let result;
+  try {
+    result = await call(ctx, REFRESH, {
+      auth: false,
+      extraHeaders: { "X-Refresh-Token": raw, "X-Auth-Refresh-Source": "plugin" },
+      body: {},
+    });
+  } catch (error) {
+    return {
+      error: `续期请求失败：${truncate(String((error && error.message) || error), 80)}`,
+      authFailed: false, transient: true,
+    };
+  }
   const token = dig(result.payload, "access_token") ?? dig(result.payload, "accessToken");
   if (result.status >= 400 || !token) {
-    return { error: `续期失败（HTTP ${result.status}）`, authFailed: isAuthFail(result) };
+    const payload = result.payload && typeof result.payload === "object" ? result.payload : {};
+    const rawErr = payload.error ?? payload.code ?? payload.err_code ?? payload.errcode ?? "";
+    const rawMsg = payload.error_description ?? payload.msg ?? payload.message ?? "";
+    const detail = [rawErr, rawMsg].map((v) => (typeof v === "string" ? v.trim() : String(v ?? "").trim()))
+      .filter(Boolean).join(" · ");
+    // 400/401/403（或 OAuth 终态错误码）是明确的凭据被拒，重试不会变好；
+    // 408/429/5xx 才是瞬时故障。续期失败时若旧票已过期，必须让这一步变成
+    // login_required，而不是普通 error —— 否则 runner 不会停，六个步骤会各试一遍。
+    const authFailed = isAuthFail(result) || result.status === 400
+      || /invalid_grant|invalid_refresh|invalid_token|expired|revoked/i.test(detail);
+    return {
+      error: `续期失败（HTTP ${result.status}${detail ? ` · ${truncate(detail, 80)}` : ""}）${authFailed ? "，需要重新登录取凭据" : ""}`,
+      authFailed,
+      transient: !authFailed,
+      rateLimited: result.status === 429,
+    };
   }
   // 上游给的是字符串；万一给了对象，String(token) 会得到字面量 "[object Object]"，
   // 而它会被当票发出去 —— 那是一次注定 401 的续期，还白烧一张一次性 refresh_token。
@@ -220,7 +243,7 @@ async function refresh(ctx) {
   const accessToken = typeof token === "string" ? token.trim() : "";
   const refreshToken = dig(result.payload, "refresh_token") ?? dig(result.payload, "refreshToken");
   if (!accessToken) {
-    return { error: `续期失败（HTTP ${result.status}）：响应里的 access_token 不是字符串` };
+    return { error: `续期失败（HTTP ${result.status}）：响应里的 access_token 不是字符串`, authFailed: false, transient: true };
   }
   const rotated = {
     accessToken,
@@ -238,6 +261,9 @@ async function refresh(ctx) {
 // 每次动手之前先确认这把票还能用。判据只看 exp —— 不要加"距上次续期超 N 天"这类
 // 触发条件：凭据真相只有一处，多一个条件就多一次白烧的续期。
 export async function ensureAuth(ctx) {
+  // 同一轮里已经确认续期失败（且旧票已过期）时，后续步骤直接复用同一结果，
+  // 不再每个步骤各打一次续期接口 —— 六步就是六倍请求，限频时会更糟。
+  if (ctx.renewFailure) return ctx.renewFailure;
   const expiresAt = num(ctx.account.cred.expiresAt) || 0;
   const ahead = num(ctx.config.refreshAheadSec) || 7 * 86400;
   // ahead 那句"还剩 7 天就别动"默认了这家发的是长票。上游一旦改发短票（比如 1 小时），
@@ -249,7 +275,15 @@ export async function ensureAuth(ctx) {
   if (expiresAt - ctx.now > ahead) return {};
   ctx.renewAttempted = true;
   const done = await refresh(ctx);
-  if (done.error && expiresAt <= ctx.now) return done;
+  if (done.error && expiresAt <= ctx.now) {
+    ctx.renewFailure = {
+      error: done.error,
+      authFailed: !!done.authFailed,
+      transient: !done.authFailed,
+      rateLimited: !!done.rateLimited,
+    };
+    return ctx.renewFailure;
+  }
   return done.error ? { warn: done.error } : { rotated: done.rotated };
 }
 
@@ -392,6 +426,7 @@ export function streakFacts(payload, { withToday = false } = {}) {
 
 export function judgeStatus(result) {
   if (isAuthFail(result)) return { verdict: "login_required", message: `签到状态被拒（HTTP ${result.status}）` };
+  if (result.status === 429) return { verdict: "rate_limited", message: "签到状态查询被限频（HTTP 429）" };
   if (result.status >= 400) return { verdict: "error", message: `签到状态查询失败：HTTP ${result.status}` };
   if (dig(result.payload, "active") === false) {
     const name = dig(result.payload, "activity_name");
@@ -410,6 +445,7 @@ export function judgeStatus(result) {
 
 export function judgeClaim(result) {
   if (isAuthFail(result)) return { status: "login_required", message: `领取被拒（HTTP ${result.status}）`, credits: 0 };
+  if (result.status === 429) return { status: "rate_limited", message: "签到领取被限频（HTTP 429）", credits: 0 };
   const body = result.payload;
   const code = codeOf(body);
   const msg = String((body && (body.msg ?? body.message)) ?? "");

@@ -90,7 +90,12 @@ export default {
       cost: 4,
       async run(ctx) {
         const ensured = await api.ensureToken(ctx);
-        if (ensured.error) return { status: "login_required", message: ensured.error, credits: 0, cred: null };
+        if (ensured.error) {
+          return {
+            status: ensured.authFailed === false ? "waiting" : "login_required",
+            message: ensured.error, credits: 0, cred: null,
+          };
+        }
         let cred = ensured.rotated || null;
         let token = ensured.token;
 
@@ -104,14 +109,20 @@ export default {
             const why = again.error || again.warn;
             // 票可能死在业务码里（HTTP 200 + code 1001）：别把「已被上游判死」说成「HTTP 200」
             const seen = status.bizCode ? `code ${status.bizCode}` : `HTTP ${status.status}`;
-            return { status: "login_required", message: `签到状态被拒（${seen}），续期也救不回来${why ? `：${why}` : ""}`, credits: 0, cred };
+            const transient = again.authFailed === false;
+            return {
+              status: transient ? "waiting" : "login_required",
+              message: `签到状态被拒（${seen}），${transient ? "续期暂时失败，下一轮再试" : "续期也救不回来"}${why ? `：${why}` : ""}`,
+              credits: 0, cred,
+            };
           }
           cred = again.rotated;
           token = again.token;
           status = await api.readStatus(ctx, token);
           if (status.authFailed) return { status: "login_required", message: "签到状态查询被拒，登录态确认失效", credits: 0, cred };
         }
-        if (status.error) return { status: "error", message: status.error, credits: 0, cred };
+        if (status.rateLimited) return { status: "rate_limited", message: "签到状态查询被限频（HTTP 429），按退避阶梯稍后再试", credits: 0, cred };
+        if (status.error) return { status: status.transient ? "waiting" : "error", message: status.error, credits: 0, cred };
         if (status.enable === false) return { status: "inactive", message: "签到功能对这个账号未启用", credits: 0, cred };
         if (status.checkedIn) {
           return { status: "already", message: `今日已签到${status.credits ? `，当前签到积分 ${status.credits}` : ""}`, credits: 0, cred };
@@ -128,7 +139,12 @@ export default {
           if (again.error || !again.rotated) {
             // 真因同状态侧：again.error/warn 里是换票接口给翻过的人话（10101 等）
             const why = again.error || again.warn;
-            return { status: "login_required", message: `领取被拒（${seen}），续期也救不回来${why ? `：${why}` : ""}`, credits: 0, cred };
+            const transient = again.authFailed === false;
+            return {
+              status: transient ? "waiting" : "login_required",
+              message: `领取被拒（${seen}），${transient ? "续期暂时失败，下一轮再试" : "续期也救不回来"}${why ? `：${why}` : ""}`,
+              credits: 0, cred,
+            };
           }
           cred = again.rotated;
           token = again.token;
@@ -169,11 +185,14 @@ export default {
   // 「测试」按钮：只换票 + 读签到状态，不发领取
   async validate(ctx) {
     const ensured = await api.ensureToken(ctx);
-    if (ensured.error) return { status: "login_required", message: ensured.error };
+    if (ensured.error) {
+      return { status: ensured.authFailed === false ? "waiting" : "login_required", message: ensured.error };
+    }
     const token = ensured.token;
     const status = await api.readStatus(ctx, token);
     if (status.authFailed) return { status: "login_required", message: `状态查询被拒（HTTP ${status.status}）` };
-    if (status.error) return { status: "error", message: status.error };
+    if (status.rateLimited) return { status: "rate_limited", message: "签到状态查询被限频（HTTP 429）" };
+    if (status.error) return { status: status.transient ? "waiting" : "error", message: status.error };
     if (status.enable === false) return { status: "inactive", message: "签到功能对这个账号未启用" };
     const usage = await api.readUsage(ctx, token);
     const tail = usage.error || usage.authFailed ? "" : `；额度包剩余 ${usage.remaining}`;

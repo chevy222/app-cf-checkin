@@ -59,6 +59,14 @@ export function secretValuesOf(tool, account) {
   return [...new Set(keys.map((key) => cred[key]).filter((value) => typeof value === "string" && value !== ""))];
 }
 
+// 工具级配置里也可能有 secret（例如 Qoder 的 machineToken / machineCode）。
+// 它们不在 account.cred 里，但同样不能出现在日志/请求记录里。
+export function configSecretValuesOf(tool, config) {
+  const cfg = config || {};
+  const keys = ((tool && tool.config) || []).filter((field) => field.secret).map((field) => field.key);
+  return [...new Set(keys.map((key) => cfg[key]).filter((value) => typeof value === "string" && value !== ""))];
+}
+
 // 一个值可能以原文、URL 编码、base64（含 URL-safe 无填充）三种形态被工具打进 message。
 // base64 只在能编码时才算（btoa 对非 Latin1 字符会抛）。
 const formsOf = (value) => {
@@ -87,6 +95,28 @@ const formsOf = (value) => {
 // 短信验证码那种「短但含数字」的形态（WorkBuddy 是 5 位）必须照洗：
 // 它含数字，不命中第二条；长度够，也不命中第一条。这正是"按长度设门槛"会漏掉的那一类。
 const isLowEntropy = (value) => value.length < 4 || (value.length <= 6 && /^[A-Za-z]+$/.test(value));
+
+// 请求记录里的 URL 也必须过一遍：查询串里可能有 msToken / a_bogus 这类会话签名，
+// 或工具配置里的 secret。参数名命中的直接打码，其余值按 secretValues 再洗一次。
+const SENSITIVE_QUERY_KEYS = new Set([
+  "mstoken", "a_bogus", "x-bogus", "x_bogus", "access_token", "refresh_token",
+  "id_token", "token", "ticket", "signature", "sig",
+]);
+export function scrubTraceUrl(raw, secrets) {
+  const text = String(raw ?? "");
+  try {
+    const url = new URL(text);
+    const pairs = [...url.searchParams.entries()].map(([key, value]) => [
+      key,
+      SENSITIVE_QUERY_KEYS.has(key.toLowerCase()) ? "***" : scrubSecrets(value, secrets),
+    ]);
+    url.search = "";
+    for (const [key, value] of pairs) url.searchParams.append(key, value);
+    return url.href;
+  } catch {
+    return scrubSecrets(text, secrets);
+  }
+}
 
 export function scrubSecrets(text, secretValues) {
   let out = String(text ?? "");
@@ -229,6 +259,7 @@ export async function writeTrace(env, { at, tool, account, uid, trigger, steps, 
       reused: !!step.reused,
       calls: trace.callsOf(step.id).map((call) => {
         const out = { ...call };
+        if (typeof out.url === "string") out.url = scrubTraceUrl(out.url, secrets);
         for (const field of ["reqBody", "resBody", "bodyError"]) {
           if (typeof out[field] === "string") out[field] = scrubSecrets(out[field], secrets);
         }
@@ -296,9 +327,11 @@ export async function clearRunLog(env, toolId) {
   }
   // 预算正好用完：再各 list 一次确认还有没有剩的（这两次只花 2 个子请求）。
   // 这里也要跳过 seen：否则刚删的键还没传播，会误判 more=true。
+  // limit 必须比 seen 的本轮上限大（CLEAR_BUDGET + 1），否则第 1 个返回的是刚删的幽灵键，
+  // 只取 1 条会把后面真正还在的键全盖住，误报 more=false。
   let more = false;
   for (const prefix of prefixes) {
-    const rest = await kv.list({ prefix, limit: 1 });
+    const rest = await kv.list({ prefix, limit: CLEAR_BUDGET + 1 });
     for (const entry of rest.keys || []) {
       if (!seen.has(entry.name)) { more = true; break; }
     }

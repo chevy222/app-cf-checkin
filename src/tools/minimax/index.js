@@ -3,7 +3,8 @@ import * as api from "./api.js";
 // MiniMax Code 签到工具。
 //
 // 与别家最大的不同：凭据是 OAuth Bearer token（access_token 前缀 mmoat_，
-// refresh_token 前缀 mmort_），不是 Cookie 也不是 JWT；没有设备头、签名或验证码。
+// refresh_token 前缀 mmort_），不是 Cookie 也不是 JWT；没有验证码。
+// 业务接口要带网关签名头 x-timestamp / x-signature（见 api.js）。
 //   · 状态与领取都要带 timezone_id（签到按它结算「今天」）
 //   · 业务码在 base_resp.status_code，HTTP 200 也可能是业务错误
 //   · 今日已领 = is_today && status === 3
@@ -89,7 +90,12 @@ export default {
       cost: 4,
       async run(ctx) {
         const ensured = await api.ensureToken(ctx);
-        if (ensured.error) return { status: "login_required", message: ensured.error, credits: 0, cred: null };
+        if (ensured.error) {
+          return {
+            status: ensured.authFailed === false ? "waiting" : "login_required",
+            message: ensured.error, credits: 0, cred: null,
+          };
+        }
         let cred = ensured.rotated || null;
         let token = ensured.token;
 
@@ -100,7 +106,12 @@ export default {
           if (again.error || !again.rotated) {
             const why = again.error || again.warn;
             const seen = status.bizCode ? `code ${status.bizCode}` : `HTTP ${status.status}`;
-            return { status: "login_required", message: `签到状态被拒（${seen}），续期也救不回来${why ? `：${why}` : ""}`, credits: 0, cred };
+            const transient = again.authFailed === false;
+            return {
+              status: transient ? "waiting" : "login_required",
+              message: `签到状态被拒（${seen}），${transient ? "续期暂时失败，下一轮再试" : "续期也救不回来"}${why ? `：${why}` : ""}`,
+              credits: 0, cred,
+            };
           }
           cred = { ...(cred || {}), ...again.rotated };
           token = again.token;
@@ -132,7 +143,12 @@ export default {
           const again = await api.ensureToken(ctx, { force: true });
           if (again.error || !again.rotated) {
             const why = again.error || again.warn;
-            return { status: "login_required", message: `领取被拒（${seen}），续期也救不回来${why ? `：${why}` : ""}`, credits: 0, cred };
+            const transient = again.authFailed === false;
+            return {
+              status: transient ? "waiting" : "login_required",
+              message: `领取被拒（${seen}），${transient ? "续期暂时失败，下一轮再试" : "续期也救不回来"}${why ? `：${why}` : ""}`,
+              credits: 0, cred,
+            };
           }
           cred = { ...(cred || {}), ...again.rotated };
           token = again.token;
@@ -162,7 +178,9 @@ export default {
   // 「测试」按钮：只读签到状态与余额，不发领取
   async validate(ctx) {
     const ensured = await api.ensureToken(ctx);
-    if (ensured.error) return { status: "login_required", message: ensured.error };
+    if (ensured.error) {
+      return { status: ensured.authFailed === false ? "waiting" : "login_required", message: ensured.error };
+    }
     const status = await api.readStatus(ctx, ensured.token);
     if (status.authFailed) {
       const seen = status.bizCode ? `code ${status.bizCode}` : `HTTP ${status.status}`;

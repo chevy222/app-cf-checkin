@@ -1,4 +1,4 @@
-import { acctKey, acctPrefix, getJson, listUids, putJson, requireKv, schedIdxKey } from "./store.js";
+import { acctKey, acctPrefix, getJson, listUids, putJson, requireKv, schedIdxKey, stepKey } from "./store.js";
 import { nowSec } from "./time.js";
 
 const MAX_FIELD_LEN = 8192;
@@ -147,6 +147,9 @@ export async function saveAccount(env, toolId, { uid, values, label, existing })
 export async function deleteAccount(env, toolId, uid) {
   const kv = requireKv(env);
   await kv.delete(acctKey(toolId, uid));
+  // 当日进度键里记着「哪些步骤已完成」。删号重加同一个 uid 时如果不清理，
+  // 新账号会直接复用旧进度、把今天的步骤全部跳过。
+  await kv.delete(stepKey(toolId, uid));
   // 顺手清掉调度索引里的残留条目，否则它会一直占位
   const index = await loadSchedIndex(env, toolId);
   if (index.entries[uid]) {

@@ -1,6 +1,10 @@
 // MiniMax Code 签到请求层。
 //
-// 鉴权只有 Bearer：Authorization: Bearer <mmoat_…>；没有设备头、签名或验证码。
+// 鉴权是 Bearer：Authorization: Bearer <mmoat_…>。
+// 2026-11-26 起 minimax-cloud 网关先验签再验登录：业务接口（status / claim / credit/details）
+// 必须带 x-timestamp（秒级 Unix）与 x-signature = md5(timestamp + SIGN_SALT + 请求体原文)，
+// GET 的请求体原文为空串，POST claim 的原文就是发送的 "{}"；不带会直接 HTTP 400 invalid signature。
+// OAuth 续期接口（account.minimax.cn/oauth2/token）是标准 OAuth，不签。
 // 所有出站都走 ctx.fetch（记账 + 域名白名单），工具层不直接调 fetch。
 //
 // 上游方言（逐条都有实测依据，改之前先看注释）：
@@ -38,6 +42,86 @@ export const CLAIM_ALREADY = 2;
 
 const PANEL_SCENES = [0, 1, 2, 3, 4];
 
+
+// 网关签名盐来自客户端公开 bundle（axios 拦截器 `${ts}I*7Cf%WZ#S&%1RlZJ&C2${body}`）。
+// Cloudflare Workers 的 Web Crypto 不保证支持 MD5，这里用纯 JS 实现，Node 测试与 Worker 同一份代码。
+const SIGN_SALT = "I*7Cf%WZ#S&%1RlZJ&C2";
+const MD5_S = [
+  7, 12, 17, 22, 7, 12, 17, 22, 7, 12, 17, 22, 7, 12, 17, 22,
+  5, 9, 14, 20, 5, 9, 14, 20, 5, 9, 14, 20, 5, 9, 14, 20,
+  4, 11, 16, 23, 4, 11, 16, 23, 4, 11, 16, 23, 4, 11, 16, 23,
+  6, 10, 15, 21, 6, 10, 15, 21, 6, 10, 15, 21, 6, 10, 15, 21,
+];
+const MD5_K = (() => {
+  const table = new Uint32Array(64);
+  for (let i = 0; i < 64; i += 1) table[i] = Math.floor(Math.abs(Math.sin(i + 1)) * 0x100000000) >>> 0;
+  return table;
+})();
+
+function md5Hex(input) {
+  const bytes = new TextEncoder().encode(String(input));
+  const bitLength = bytes.length * 8;
+  const paddedLength = (((bytes.length + 8) >> 6) + 1) << 6;
+  const buffer = new Uint8Array(paddedLength);
+  buffer.set(bytes);
+  buffer[bytes.length] = 0x80;
+  const view = new DataView(buffer.buffer);
+  view.setUint32(paddedLength - 8, bitLength >>> 0, true);
+  view.setUint32(paddedLength - 4, Math.floor(bitLength / 0x100000000) >>> 0, true);
+  let a0 = 0x67452301;
+  let b0 = 0xefcdab89;
+  let c0 = 0x98badcfe;
+  let d0 = 0x10325476;
+  const words = new Uint32Array(16);
+  for (let offset = 0; offset < paddedLength; offset += 64) {
+    for (let i = 0; i < 16; i += 1) words[i] = view.getUint32(offset + i * 4, true);
+    let a = a0;
+    let b = b0;
+    let c = c0;
+    let d = d0;
+    for (let i = 0; i < 64; i += 1) {
+      let f;
+      let g;
+      if (i < 16) {
+        f = (b & c) | (~b & d);
+        g = i;
+      } else if (i < 32) {
+        f = (d & b) | (~d & c);
+        g = (5 * i + 1) % 16;
+      } else if (i < 48) {
+        f = b ^ c ^ d;
+        g = (3 * i + 5) % 16;
+      } else {
+        f = c ^ (b | ~d);
+        g = (7 * i) % 16;
+      }
+      const sum = (f + a + MD5_K[i] + words[g]) >>> 0;
+      a = d;
+      d = c;
+      c = b;
+      const shift = MD5_S[i];
+      b = (b + ((sum << shift) | (sum >>> (32 - shift)))) >>> 0;
+    }
+    a0 = (a0 + a) >>> 0;
+    b0 = (b0 + b) >>> 0;
+    c0 = (c0 + c) >>> 0;
+    d0 = (d0 + d) >>> 0;
+  }
+  const out = new Uint8Array(16);
+  const outView = new DataView(out.buffer);
+  outView.setUint32(0, a0, true);
+  outView.setUint32(4, b0, true);
+  outView.setUint32(8, c0, true);
+  outView.setUint32(12, d0, true);
+  return [...out].map((byte) => byte.toString(16).padStart(2, "0")).join("");
+}
+
+/** 给一次 minimax-cloud 业务请求签名：返回要带上的两个头。GET 的 body 传空串。 */
+export function signMinimaxRequest({ timestamp = Math.floor(Date.now() / 1000), body = "" } = {}) {
+  const ts = String(timestamp);
+  return { "x-timestamp": ts, "x-signature": md5Hex(`${ts}${SIGN_SALT}${body}`) };
+}
+
 const timeoutMs = (config) => {
   const raw = Number(config.timeoutMs);
   return Number.isFinite(raw) && raw > 0 ? raw : 30000;
@@ -73,6 +157,10 @@ async function request(ctx, { method, host, path, query, token, body, contentTyp
   const headers = { Accept: "application/json" };
   if (token) headers.Authorization = `Bearer ${token}`;
   if (contentType) headers["Content-Type"] = contentType;
+  // 只签业务接口；OAuth 续期（account.minimax.cn）是标准 OAuth，不带网关签名头。
+  if (host === API_HOST) {
+    Object.assign(headers, signMinimaxRequest({ body: method === "POST" ? String(body ?? "{}") : "" }));
+  }
   const init = { method, headers, signal: AbortSignal.timeout(timeoutMs(ctx.config)) };
   if (body !== undefined) init.body = body;
   const response = await ctx.fetch(url.toString(), init);
@@ -336,17 +424,26 @@ export async function ensureToken(ctx, { force = false } = {}) {
     Object.assign(cred, exchanged.cred);
     return { token: exchanged.cred.accessToken, rotated: exchanged.cred };
   }
-  if (remaining <= 0 || exchanged.authFailed) {
-    // 快照里没写 expiresAt 时 remaining 为负 —— 第一次运行会顺势续期并写入到期时间，
-    // 这也是 Trae 已有的做法：不猜一个日期假装知道。
-    const detail = exchanged.error || `续期失败（HTTP ${exchanged.status ?? "-"}）`;
-    return {
-      error: `登录态已过期或无法确认：${detail}${/重新取/.test(detail) ? "" : "；需要重新取一次凭据"}`,
-      authFailed: true,
-    };
+  const detail = exchanged.error || `续期失败（HTTP ${exchanged.status ?? "-"}）`;
+  if (exchanged.authFailed) {
+    // 只有明确的终态码（invalid_grant / invalid_token 等）或缺少 refresh_token
+    // 才是"必须重录"。旧票还没过期时只记警告，继续用旧票。
+    if (force || remaining <= 0) {
+      return {
+        error: `登录态已过期或无法确认：${detail}${/重新取/.test(detail) ? "" : "；需要重新取一次凭据"}`,
+        authFailed: true,
+      };
+    }
+    return { token: cred.accessToken, warn: detail };
+  }
+  // 超时 / 5xx / 响应结构异常是瞬时故障。以前这里把 remaining<=0 一律 authFailed:true，
+  // 新账号恰好没有 expiresAt（remaining 为负），第一次续期遇 503 就会被误报成登录失效。
+  if (force) return { error: `续期暂时失败：${detail}；下一轮会自动重试`, authFailed: false, transient: true };
+  if (remaining <= 0) {
+    return { error: `登录态已过期，续期暂时失败：${detail}；下一轮会自动重试`, authFailed: false, transient: true };
   }
   // 还没过期、只是后台续期抖动：沿用旧票，不把一次续期失败报成登录失效
-  return { token: cred.accessToken, warn: exchanged.error || "续期未成功，本次沿用旧票" };
+  return { token: cred.accessToken, warn: detail };
 }
 
 export const minimaxHosts = [API_HOST, ACCOUNT_HOST];

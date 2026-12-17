@@ -90,12 +90,20 @@ function explainExchangeReject(result) {
 
 // 换票。注意它会换出**新的 refresh_token**，旧串用过一次即废
 async function exchangeToken(ctx, refreshToken) {
-  const result = await post(ctx, EXCHANGE, HOST, { "User-Agent": electronUA }, {
-    ClientID: CLIENT_ID,
-    RefreshToken: refreshToken,
-    ClientSecret: CLIENT_SECRET_PLACEHOLDER,
-    UserID: "",
-  });
+  let result;
+  try {
+    result = await post(ctx, EXCHANGE, HOST, { "User-Agent": electronUA }, {
+      ClientID: CLIENT_ID,
+      RefreshToken: refreshToken,
+      ClientSecret: CLIENT_SECRET_PLACEHOLDER,
+      UserID: "",
+    });
+  } catch (error) {
+    return {
+      error: `换票请求失败：${String((error && error.message) || error)}`,
+      authFailed: false, transient: true,
+    };
+  }
   if (result.status >= 400 && result.status < 500) {
     return { authFailed: true, status: result.status, error: explainExchangeReject(result) };
   }
@@ -154,18 +162,22 @@ export async function ensureToken(ctx, { force = false } = {}) {
     Object.assign(cred, exchanged.cred);
     return { token: exchanged.cred.accessToken, rotated: exchanged.cred };
   }
-  if (remaining <= 0) {
-    // 真因在这里带出去（10101 等码已由 exchangeToken 翻成人话）；什么都没解析出来时
-    // 才退回带 HTTP 状态码的通用文案 —— 丢掉码只报「HTTP 400」会让用户以为这是网络抖动
-    return {
-      error: exchanged.error
-        ? `登录态已过期，${exchanged.error}`
-        : `登录态已过期且续期失败（HTTP ${exchanged.status ?? "-"}），需要重新取一次凭据`,
-      authFailed: true,
-    };
+  const detail = exchanged.error || `续期失败（HTTP ${exchanged.status ?? "-"}）`;
+  if (exchanged.authFailed) {
+    // 4xx 才是终态（10101/20101/20403 等，exchangeToken 已翻成人话）。
+    // 旧票还没过期时只在后台续期失败，不让它影响本条仍可用的 accessToken。
+    if (force || remaining <= 0) {
+      return { error: `登录态已过期，${detail}`, authFailed: true };
+    }
+    return { token: cred.accessToken, warn: detail };
   }
-  // 还没过期、只是续期没成功 —— 沿用旧票继续，别把一次续期抖动报成登录失效
-  return { token: cred.accessToken, warn: exchanged.error || "续期未成功，本次沿用旧票" };
+  // 超时 / 5xx / 响应结构异常是瞬时故障：不能报 login_required 骗用户重录凭据。
+  // force 时旧票已经被业务接口拒了，只能等下一轮；其余时候旧票没过期就沿用。
+  if (force) return { error: `续期暂时失败：${detail}；下一轮会自动重试`, authFailed: false, transient: true };
+  if (remaining <= 0) {
+    return { error: `登录态已过期，续期暂时失败：${detail}；下一轮会自动重试`, authFailed: false, transient: true };
+  }
+  return { token: cred.accessToken, warn: detail };
 }
 
 const httpAuthFail = (result) => result.status === 401 || result.status === 403;
@@ -178,6 +190,10 @@ const isAuthBizCode = (code) => code === 1001 || code === 1002;
 export async function readStatus(ctx, token) {
   const result = await post(ctx, STATUS, HOST, claimHeaders(ctx, token), { req_source: 1 });
   if (httpAuthFail(result)) return { authFailed: true, status: result.status };
+  if (result.status === 429) return { rateLimited: true, status: 429 };
+  if (result.status >= 500) {
+    return { error: `签到状态查询失败：HTTP ${result.status}`, transient: true, status: result.status };
+  }
   if (result.status >= 400) return { error: `签到状态查询失败：HTTP ${result.status}` };
   const body = result.payload || {};
   const code = body.code === undefined || body.code === null ? null : Number(body.code);
@@ -217,13 +233,14 @@ export async function readUsage(ctx, token) {
 
 // 业务码方言 → 内核状态。这一小段是 Trae 全部"方言"的所在，顺序不能乱（见下）。
 // credits 不再从这里取：签到成功文案直接用 status 接口的 credits，claim 的 credits 时有时无不稳定。
-export function translateClaim({ code, msg }) {
+export function translateClaim({ code, msg, status }) {
   const low = msg.toLowerCase();
   // 鉴权失败必须排在最前：这类响应的话术不定（1001/1002 可能裹在 200 里），
   // 不能等下面的文案正则去捞；处置与 HTTP 401/403 相同 —— 强制换票重试
   if (isAuthBizCode(code)) return { status: "login_required", message: msg || `登录态失效（code ${code}）` };
-  if (code === 9074 || code === 429 || msg.includes("频繁") || msg.includes("太多") || low.includes("too frequent")) {
-    return { status: "rate_limited", message: msg || `服务器繁忙（code ${code}）` };
+  // HTTP 429 本身也是限频，不能因为 body 没带业务 code 就掉进"响应结构异常"。
+  if (status === 429 || code === 9074 || code === 429 || msg.includes("频繁") || msg.includes("太多") || low.includes("too frequent")) {
+    return { status: "rate_limited", message: msg || `服务器繁忙（HTTP ${status ?? code}）` };
   }
   // 「已」字开头的中文消息里混着"请求已过期""账号已在其他设备登录"这类完全不同的故障，
   // 所以只能收窄到这几个说法。裸 msg.includes("已") 会把它们全报成"今天签过了"。
@@ -231,6 +248,9 @@ export function translateClaim({ code, msg }) {
   // 这个码就会掉进 error，把"今天已经签过"报成故障。
   if (code === 9095 || low.includes("already") || /已(签到|领取|领过|签过)/.test(msg)) {
     return { status: "already", message: msg || "今日已签到" };
+  }
+  if (status >= 500) {
+    return { status: "waiting", message: msg || `签到请求上游异常（HTTP ${status}），下一轮再试` };
   }
   if (code === 0 || low.includes("success")) {
     return { status: "claimed", message: msg || "签到成功" };

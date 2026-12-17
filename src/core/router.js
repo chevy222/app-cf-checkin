@@ -245,7 +245,8 @@ async function accountUpdate(ctx, tool, uid) {
   // 而算 uid 可能要打上游（Trae 是 GetUserInfo）。不加这个条件，
   // 票据一过期，用户连改个备注名都会被"取不出账号标识"挡住。
   const credKeys = new Set((tool.creds || []).map((field) => field.key));
-  const credTouched = Object.keys(values).some((key) => credKeys.has(key));
+  const credTouched = Object.keys(values).some((key) =>
+    credKeys.has(key) && values[key] !== String(account.cred[key] ?? ""));
   const derived = !credTouched ? { uid, cred: null } : await resolveUid(ctx, tool, { ...account.cred, ...values });
   const uidKeyName = (tool.creds.find((field) => field.required && !field.readonly) || {}).key;
   if (derived.error) {

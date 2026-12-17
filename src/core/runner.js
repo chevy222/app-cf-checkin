@@ -5,7 +5,7 @@ import { isOff, loadFlags } from "./flags.js";
 import { trackedFetch } from "./budget.js";
 import { makeTrace } from "./trace.js";
 import { clearProgress, configComplete, dayOf, isDue, loadProgress, missingConfigFields, saveProgress } from "./scheduler.js";
-import { secretValuesOf, scrubSecrets, writeRunLog, writeTrace } from "./logs.js";
+import { configSecretValuesOf, secretValuesOf, scrubSecrets, writeRunLog, writeTrace } from "./logs.js";
 import { CONTINUABLE, SETTLED, SUCCESS } from "./status.js";
 import { nowSec } from "./time.js";
 
@@ -83,10 +83,11 @@ async function runOneAccount({ env, budget, tool, uid, config, day, now, trigger
   // 只包住取锁一处，紧随其后的进度读会以同样方式再抛，整轮照样炸。
   let account;
   let progress;
+  const lock = lockKey(tool.id, uid);
+  let lockTouchedAt = Date.now();
   try {
-    const key = lockKey(tool.id, uid);
-    if (await kv.get(key)) return { ...bare("skipped", "已有运行在途"), quiet: true };
-    await kv.put(key, String(now), { expirationTtl: LOCK_TTL });
+    if (await kv.get(lock)) return { ...bare("skipped", "已有运行在途"), quiet: true };
+    await kv.put(lock, String(now), { expirationTtl: LOCK_TTL });
     progress = await loadProgress(env, tool, uid, day);
     account = await getAccount(env, tool.id, uid);
   } catch (error) {
@@ -102,7 +103,7 @@ async function runOneAccount({ env, budget, tool, uid, config, day, now, trigger
   // （进度键、运行日志正文、运行日志 metadata、手动执行的响应 HTML、
   //  scheduled 的 console.log 与 /api/tick 返回值），
   // 只在落盘那一个出口洗，另外四个照样把票据原样带出去。
-  let secrets = secretValuesOf(tool, account);
+  let secrets = [...secretValuesOf(tool, account), ...configSecretValuesOf(tool, config)];
   const stale = [];                 // 被轮换掉的旧串：上游可能把它回显进 message，得继续洗
   const persistedCred = {};         // 本轮已经落盘过的凭据字段，防止同一步的返回值被反复写回
   // 请求记录：挂到 ctx.fetch 上，工具完全不知道它的存在（工具一行都不用改）
@@ -152,26 +153,36 @@ async function runOneAccount({ env, budget, tool, uid, config, day, now, trigger
     // ctx.account.cred（好让紧接着的下一步用新串）—— 等于内核事后拿到的 previous 已经是新值。
     // 那时再去 outcome.cred 里对比，被换掉的旧串就不在集合里了，而上游最爱回显的
     // 恰恰是"你刚才带来的那把票"，于是旧票据会明文进运行日志（KV 存 30 天、详情页可点看）。
-    const secretsBefore = secretValuesOf(tool, account);
+    const secretsBefore = [...secretValuesOf(tool, account), ...configSecretValuesOf(tool, config)];
+    const credBefore = { ...account.cred };
     let outcome;
     try {
       outcome = await step.run(ctx);
     } catch (error) {
       outcome = { status: "error", message: String((error && error.message) || error) };
     }
-    // 凭据轮换：三家的续期接口都会换出一次性的新串。步骤把新值放在 outcome.cred 里交回来，
-    // 内核先并进内存（下一步要用），再**当场**落盘 —— 攒到本轮收尾才写的话，
-    // 中间任何一次掐死都会把新旧两张串同时烧掉。
-    let rotated = null;
+    // 凭据轮换：三家的续期接口都会换出一次性的新串。工具可能就地改写 ctx.account.cred，
+    // 也可能把新值放在 outcome.cred 里交回来。两种都必须**当场**落盘 —— 尤其当换票成功、
+    // 紧接着的上游请求却超时抛错时，outcome 里没有 cred，不对比快照就会把新票丢掉，
+    // 而旧 refresh_token 已被上游作废，账号直接变成 login_required。
+    const rotatedFields = {};
     if (outcome && outcome.cred && typeof outcome.cred === "object") {
-      const patched = Object.entries(outcome.cred).filter(([, value]) => typeof value === "string" && value !== "");
-      if (patched.length) {
-        for (const [field, value] of patched) account.cred[field] = value;
-        rotated = Object.fromEntries(patched);
+      for (const [field, value] of Object.entries(outcome.cred)) {
+        if (typeof value === "string" && value !== "") {
+          account.cred[field] = value;
+          if (value !== credBefore[field]) rotatedFields[field] = value;
+        }
       }
     }
-    // 两种轮换都收：就地改写的、只回传 outcome.cred 的。丢掉的值永久留在本轮的脱敏集合里
-    const secretsNow = secretValuesOf(tool, account);
+    for (const field of tool.creds || []) {
+      const value = account.cred[field.key];
+      if (typeof value === "string" && value !== "" && value !== credBefore[field.key]) {
+        rotatedFields[field.key] = value;
+      }
+    }
+    const rotated = Object.keys(rotatedFields).length ? rotatedFields : null;
+    // 丢掉的值永久留在本轮的脱敏集合里（配置里的 secret 值也一并洗）
+    const secretsNow = [...secretValuesOf(tool, account), ...configSecretValuesOf(tool, config)];
     for (const value of secretsBefore) if (!secretsNow.includes(value)) stale.push(value);
     secrets = secretsNow.concat(stale);
     // cost 只是估算。实际超出估算要显式记下来，否则"估偏低"会被静默吸收，
@@ -202,6 +213,14 @@ async function runOneAccount({ env, budget, tool, uid, config, day, now, trigger
       }
     }
     results.push({ id: step.id, label: step.label, ...record, over });
+
+    // 多步账号一轮可能跑超过锁的 TTL（WorkBuddy 六步串行，慢网下很常见）。
+    // 按真实耗时判断：距上次续锁超过 30 秒才写一次 KV，正常快跑不增加 KV 写；
+    // 跑完后仍保留「90 秒内不可重复触发」的语义。
+    if (Date.now() - lockTouchedAt >= 30_000) {
+      await safe(() => kv.put(lock, String(now), { expirationTtl: LOCK_TTL }));
+      lockTouchedAt = Date.now();
+    }
 
     // 只有真正做完的步骤才进进度表。rate_limited / error / deferred 都是瞬时的，
     // 记成"已完成"会让下一轮直接复用、永远不再重试。
@@ -480,8 +499,18 @@ export async function validateAccount({ env, budget, tool, uid, now = nowSec() }
   if (typeof tool.validate !== "function") return { status: "error", message: "该工具未提供连接测试" };
   const kv = requireKv(env);
   const config = await getJson(kv, toolKey(tool.id), {});
+  const missing = missingConfigFields(tool, config);
+  if (missing.length) {
+    return { status: "error", message: `工具配置未完成（缺：${missing.join("、")}），请先到「工具配置」补齐再测试` };
+  }
   const account = await getAccount(env, tool.id, uid);
   if (!account) return { status: "error", message: "记录无法解析，请在界面删除后重新添加" };
+  // 「测试」也会续期并消耗一次性 refresh_token，必须和定时执行共用同一把账号锁；
+  // 否则用户点测试恰好撞上 cron，两边各刷一次，后写回的一方会把先写回的票作废。
+  const lock = lockKey(tool.id, uid);
+  if (await kv.get(lock)) return { status: "error", message: "这个账号已有运行在途，稍后再点测试" };
+  await kv.put(lock, String(now), { expirationTtl: LOCK_TTL });
+  try {
   const before = Object.entries(account.cred).filter(([key]) => key !== "label");
   const snapshot = Object.fromEntries(before);
   const ctx = { account, config, tool, env, kv, budget, now, day: dayOf(tool, now), trigger: "validate", fetch: trackedFetch(budget, tool.hosts) };
@@ -514,7 +543,8 @@ export async function validateAccount({ env, budget, tool, uid, now = nowSec() }
     .filter(([key, value]) => typeof value === "string" && value !== "" && value !== account.cred[key])
     .map(([, value]) => value);
   const secrets = [...new Set([
-    ...secretValuesOf(tool, account), ...rotatedAway, ...Object.values(changed),
+    ...secretValuesOf(tool, account), ...configSecretValuesOf(tool, config),
+    ...rotatedAway, ...Object.values(changed),
   ])];
   return {
     status: outcome && outcome.status ? outcome.status : "error",
@@ -522,4 +552,7 @@ export async function validateAccount({ env, budget, tool, uid, now = nowSec() }
     message: truncate(scrubSecrets((outcome && outcome.message) || "未返回结果", secrets), 200)
       + (Object.keys(changed).length ? (persisted ? "（本次测试顺带续了期，新凭据已写回）" : "（本次测试换出的新凭据**没能写回**，旧串已用过，请尽快重新录入）") : ""),
   };
+  } finally {
+    try { await kv.delete(lock); } catch { /* 锁靠 TTL 兜底过期 */ }
+  }
 }

@@ -1,4 +1,5 @@
 import test from "node:test";
+import { createHash } from "node:crypto";
 import assert from "node:assert/strict";
 import worker from "../src/index.js";
 import { TOOLS, findTool, checkToolContract, visibleTools } from "../src/tools/index.js";
@@ -7,9 +8,10 @@ import { coerceFields, saveAccount, schedOf, commitSchedEntries, loadSchedIndex 
 import { listUids } from "../src/core/store.js";
 import { aggregate, runAccountNow, runTick, validateAccount } from "../src/core/runner.js";
 import { makeBudget, trackedFetch } from "../src/core/budget.js";
-import { listRunLog, readRunLog, scrubSecrets, writeRunLog, traceKeyOf } from "../src/core/logs.js";
+import { CLEAR_BUDGET, clearRunLog, configSecretValuesOf, listRunLog, readRunLog, scrubSecrets, scrubTraceUrl, writeRunLog, traceKeyOf } from "../src/core/logs.js";
 import { logicalDay, cstDate } from "../src/core/time.js";
 import * as wbApi from "../src/tools/workbuddy/api.js";
+import * as minimaxApi from "../src/tools/minimax/api.js";
 import * as traeApi from "../src/tools/trae/api.js";
 import { normalizeCookie, uidFromCookie } from "../src/tools/doubao/api.js";
 const { idemKey } = wbApi;
@@ -6778,5 +6780,360 @@ test("[minimax] 没保存过工具配置也能跑：签到时区默认 Asia/Shan
     const view = planOf(summary, "minimax").accounts[0];
     assert.equal(view.status, "already");
     assert.equal(stub.seen[0].query, "?timezone_id=Asia%2FShanghai", "空配置应回落到 Asia/Shanghai");
+  } finally { stub.restore(); }
+});
+
+
+// ═══════════ 2026-12-17 审核修复的回归锁 ═══════════
+
+test("[runner] 续期后就地改写 cred 再抛错，新凭据也必须落盘（一次性 refresh_token 不能丢）", async () => {
+  const kv = fakeKv();
+  const uid = "ROT1";
+  const tool = {
+    ...syntheticTool("rot", [{
+      id: "claim", label: "领取", cost: 4,
+      async run(ctx) {
+        ctx.account.cred.refreshToken = "rt-new-ROTATED-VALUE";
+        ctx.account.cred.expiresAt = String(cst(200));
+        throw new Error("换票后上游超时");
+      },
+    }]),
+    creds: [
+      { key: "refreshToken", label: "Refresh Token", secret: true },
+      { key: "expiresAt", label: "到期", readonly: true },
+    ],
+  };
+  kv.store.set("v1:tool:rot", "{}");
+  kv.store.set(`v1:acct:rot:${uid}`, JSON.stringify({
+    label: "x", cred: { refreshToken: "rt-old-OLD-VALUE", expiresAt: "1" }, createdAt: 1, updatedAt: 1,
+  }));
+  kv.store.set("v1:schedidx:rot", JSON.stringify({ day: null, entries: {} }));
+  const { summary } = await tickWith(kv, [tool]);
+  const view = planOf(summary, "rot").accounts[0];
+  assert.equal(view.status, "error");
+  const saved = JSON.parse(kv.store.get(`v1:acct:rot:${uid}`)).cred;
+  assert.equal(saved.refreshToken, "rt-new-ROTATED-VALUE", "就地改写的新凭据在抛错后也要落盘");
+  assert.equal(saved.expiresAt, String(cst(200)));
+  assert.match(view.message, /已换新凭据/);
+  assert.ok(!JSON.stringify(summary).includes("rt-new-ROTATED-VALUE") && !JSON.stringify(summary).includes("rt-old-OLD-VALUE"),
+    "新旧凭据都不得进入结果文案");
+});
+
+test("[trae] HTTP 429 在状态/领取两边都归 rate_limited 并进退避，不算普通报错", async () => {
+  assert.equal(traeApi.translateClaim({ code: null, msg: "", status: 429 }).status, "rate_limited");
+  const now = cst(10);
+
+  // 状态查询 429：不继续 claim，按第一档 5 分钟退避
+  const kv1 = fakeKv();
+  seedTrae(kv1);
+  const stub1 = stubUpstream({ "POST /trae/api/v2/ug/checkin_credits/status": { status: 429, body: "" } });
+  try {
+    const { summary } = await traeTick(kv1, now);
+    const view = planOf(summary, "trae").accounts[0];
+    assert.equal(view.status, "rate_limited");
+    assert.equal(stub1.seen.filter((r) => r.path.endsWith("/claim")).length, 0);
+    const entry = schedEntryOf(kv1, "trae", "991001");
+    assert.equal(entry.lastStatus, "rate_limited");
+    assert.equal(entry.rateStrikes, 1);
+  } finally { stub1.restore(); }
+
+  // 领取 429：同样归 rate_limited，而不是「签到响应结构异常」
+  const kv2 = fakeKv();
+  seedTrae(kv2);
+  const stub2 = stubUpstream({
+    "POST /trae/api/v2/ug/checkin_credits/status": statusOf(false, 0),
+    "POST /trae/api/v2/ug/checkin_credits/claim": { status: 429, body: "Too Many Requests" },
+  });
+  try {
+    const { summary } = await traeTick(kv2, now);
+    const view = planOf(summary, "trae").accounts[0];
+    assert.equal(view.status, "rate_limited");
+    assert.match(view.message, /限频|429/);
+    assert.equal(schedEntryOf(kv2, "trae", "991001").lastStatus, "rate_limited");
+  } finally { stub2.restore(); }
+});
+
+test("[trae] 过期续期遇 503：报 waiting，不误报 login_required", async () => {
+  const kv = fakeKv();
+  seedTrae(kv, "991500", { expiresAt: cst(9) });
+  const stub = stubUpstream({ "POST /cloudide/api/v3/trae/oauth/ExchangeToken": { status: 503, body: "upstream down" } });
+  try {
+    const { summary } = await traeTick(kv);
+    const view = planOf(summary, "trae").accounts[0];
+    assert.equal(view.status, "waiting", view.message);
+    assert.match(view.message, /续期暂时失败|下一轮/);
+    assert.equal(stub.seen.filter((r) => r.path.endsWith("/status")).length, 0, "续期瞬时失败不该拿旧票继续打状态");
+    assert.equal(schedEntryOf(kv, "trae", "991500").lastStatus, "waiting");
+  } finally { stub.restore(); }
+});
+
+test("[minimax] 新账号无 expiresAt 首次续期遇 503：waiting 而非 login_required", async () => {
+  const kv = fakeKv();
+  seedMinimax(kv, "mm503", { expiresAt: null });
+  const stub = stubUpstream({ [MM_TOKEN]: { status: 503, body: "upstream down" } });
+  try {
+    const { summary } = await minimaxTick(kv);
+    const view = planOf(summary, "minimax").accounts[0];
+    assert.equal(view.status, "waiting", view.message);
+    assert.match(view.message, /续期暂时失败/);
+    assert.equal(stub.seen.filter((r) => r.path.endsWith("/signin/status")).length, 0);
+    assert.equal(schedEntryOf(kv, "minimax", "mm503").lastStatus, "waiting");
+  } finally { stub.restore(); }
+});
+
+test("[workbuddy] 过期续期 400 invalid_grant：login_required 且只刷新一次，不六步各刷一次", async () => {
+  const kv = fakeKv();
+  seedWorkbuddy(kv, "wb400", { expiresAt: cst(9) });
+  const stub = stubUpstream({
+    ...wbIdleRoutes(),
+    "POST /v2/plugin/auth/token/refresh": { status: 400, payload: { error: "invalid_grant", error_description: "refresh token expired" } },
+  });
+  try {
+    const { summary } = await wbTick(kv);
+    const view = wbView(summary);
+    assert.equal(view.status, "login_required");
+    assert.match(view.message, /重新登录取凭据/);
+    assert.equal(stub.seen.filter((r) => r.path.endsWith("/token/refresh")).length, 1, "续期被拒只该尝试一次");
+    assert.equal(stub.seen.length, 1, "登录失效后不该继续打业务接口");
+    assert.equal(schedEntryOf(kv, "workbuddy", "wb400").lastStatus, "login_required");
+  } finally { stub.restore(); }
+});
+
+test("[workbuddy] 过期续期 503：六个步骤都 wait，且只刷一次续期、不拿旧票打业务接口", async () => {
+  const kv = fakeKv();
+  seedWorkbuddy(kv, "wb503", { expiresAt: cst(9) });
+  const stub = stubUpstream({
+    ...wbIdleRoutes(),
+    "POST /v2/plugin/auth/token/refresh": { status: 503, body: "down" },
+  });
+  try {
+    const { summary } = await wbTick(kv);
+    const view = wbView(summary);
+    assert.equal(view.status, "waiting", view.message);
+    assert.equal(stub.seen.filter((r) => r.path.endsWith("/token/refresh")).length, 1);
+    assert.equal(stub.seen.length, 1, "续期瞬时失败时不该再打任何业务接口");
+    assert.ok(view.steps.length >= 6 && view.steps.every((step) => step.status === "waiting"), "六步都应复用同一次续期失败结果");
+  } finally { stub.restore(); }
+});
+
+test("[workbuddy] 各步骤读接口 429/5xx 不得被当成 ok/already 收工", async () => {
+  // judgeClaim 直测：429 + 空 body 不能被「空 body = 已领」吞掉
+  assert.equal(wbApi.judgeClaim({ status: 429, payload: null, text: "" }).status, "rate_limited");
+
+  const cases = [
+    ["GET /v2/activity/growth/buddy/quota", { status: 429, body: "" }, "blindbox", "rate_limited"],
+    ["GET /v2/activity/growth/lottery/chances", { status: 500, body: "boom" }, "lottery", "error"],
+    ["GET /v2/activity/growth/streak", { status: 500, body: "boom" }, "redeem", "error"],
+    ["GET /v2/activity/growth/tasks", { status: 500, body: "boom" }, "tasks", "error"],
+    ["GET /v2/activity/growth/buddy/travel/status", { status: 500, body: "boom" }, "travel", "error"],
+  ];
+  for (const [route, res, stepId, expected] of cases) {
+    const kv = fakeKv();
+    seedWorkbuddy(kv, `wb-${stepId}`);
+    const stub = stubUpstream(wbIdleRoutes({ [route]: res }));
+    try {
+      const { summary } = await wbTick(kv);
+      const step = wbStep(summary, stepId);
+      assert.equal(step.status, expected, `${route} ${res.status} → ${stepId} 应为 ${expected}，实际：${step.status} ${step.message}`);
+    } finally { stub.restore(); }
+  }
+});
+
+test("[workbuddy] 领取/开盒中途 429：已成功部分保留并报 partial，不吞成 claimed", async () => {
+  const kv = fakeKv();
+  seedWorkbuddy(kv, "wb-mid429");
+  let openCalls = 0;
+  const stub = stubUpstream(wbIdleRoutes({
+    "GET /v2/activity/growth/buddy/quota": { payload: { affordable: 2 } },
+    "POST /v2/activity/growth/buddy/open": () => {
+      openCalls += 1;
+      return openCalls === 1
+        ? { payload: { code: 0, results: [{ instance: { credit: 5 } }] } }
+        : { status: 429, body: "slow down" };
+    },
+  }));
+  try {
+    const { summary } = await wbTick(kv);
+    const step = wbStep(summary, "blindbox");
+    assert.equal(step.status, "partial", step.message);
+    assert.match(step.message, /HTTP 429/);
+    assert.equal(wbView(summary).credits, 5);
+  } finally { stub.restore(); }
+});
+
+test("[trae] 只改备注名不触发 GetUserInfo", async () => {
+  const kv = fakeKv();
+  const uid = seedTrae(kv, "991700");
+  const stub = stubUpstream({});
+  try {
+    const res = await hit(`/account/trae/${uid}/edit`, {
+      method: "POST", env: envFor(kv),
+      body: form({ pwd: PASSWORD, label: "只改个备注", accessToken: "", refreshToken: "", ahaDeviceId: "1234567890123456" }),
+    });
+    assert.equal(res.status, 303, `编辑备注不该被拦：HTTP ${res.status}`);
+    assert.equal(stub.seen.length, 0, "凭据值没变就不该请求 GetUserInfo");
+    const saved = JSON.parse(kv.store.get(`v1:acct:trae:${uid}`));
+    assert.equal(saved.label, "只改个备注");
+    assert.equal(saved.cred.refreshToken, "rt-trae-old-AAAAAAAA");
+  } finally { stub.restore(); }
+});
+
+test("[runner] 删号时一并清理当日步骤进度，同日重加同 uid 不继承旧进度", async () => {
+  const kv = fakeKv();
+  const uid = seedTrae(kv, "991800");
+  kv.store.set(`v1:step:trae:${uid}`, JSON.stringify({ day: "2026-12-17", done: { checkin: true } }));
+  const res = await hit(`/account/trae/${uid}/delete`, {
+    method: "POST", env: envFor(kv), body: form({ pwd: PASSWORD }),
+  });
+  assert.equal(res.status, 303);
+  assert.ok(!kv.store.has(`v1:acct:trae:${uid}`));
+  assert.ok(!kv.store.has(`v1:step:trae:${uid}`), "删号后步骤进度键必须一起删掉");
+});
+
+test("[runner] 测试入口先查配置完整性，且与定时运行共用账号锁", async () => {
+  const tool = findTool("qoder");
+  const kv = fakeKv();
+  seedQoder(kv, "qdr-cfg", { device: false });
+  const missing = await validateAccount({
+    env: envFor(kv), budget: makeBudget(45), tool, uid: "qdr-cfg", now: cst(10),
+  });
+  assert.equal(missing.status, "error");
+  assert.match(missing.message, /工具配置未完成/);
+
+  const kv2 = fakeKv();
+  seedQoder(kv2, "qdr-lock");
+  kv2.store.set("v1:lock:qoder:qdr-lock", String(cst(10)));
+  const stub = stubUpstream({});
+  try {
+    const locked = await validateAccount({
+      env: envFor(kv2), budget: makeBudget(45), tool, uid: "qdr-lock", now: cst(10),
+    });
+    assert.equal(locked.status, "error");
+    assert.match(locked.message, /已有运行在途/);
+    assert.equal(stub.seen.length, 0, "有锁时不该发任何请求");
+    assert.equal(kv2.store.get("v1:lock:qoder:qdr-lock"), String(cst(10)), "别人的锁不能被测试删掉");
+  } finally { stub.restore(); }
+});
+
+test("[logs] 请求记录 URL 脱敏：敏感参数名与配置 secret 都打码", () => {
+  const url = "https://www.doubao.com/alice/ug/campaign/v3/detail/?msToken=RAW-MSTOKEN-123456&a_bogus=RAW-BOGUS-123456&q=CONFIG-SECRET-999";
+  const out = scrubTraceUrl(url, ["CONFIG-SECRET-999"]);
+  assert.ok(!out.includes("RAW-MSTOKEN-123456"), `msToken 没洗掉：${out}`);
+  assert.ok(!out.includes("RAW-BOGUS-123456"), `a_bogus 没洗掉：${out}`);
+  assert.ok(!out.includes("CONFIG-SECRET-999"), `配置 secret 没洗掉：${out}`);
+  assert.match(out, /msToken=/);
+  assert.deepEqual(configSecretValuesOf(findTool("qoder"), { machineToken: "MT-secret-value", machineCode: "MC-secret-value" }),
+    ["MT-secret-value", "MC-secret-value"]);
+});
+
+test("[runner] 配置里的 secret 不得进入运行日志/测试结果", async () => {
+  const CONFIG_SECRET = "CONFIG-TOP-SECRET-778899";
+  const tool = {
+    ...syntheticTool("cfgsec", [{
+      id: "claim", label: "领取", cost: 4,
+      async run(ctx) { throw new Error(`上游回显了 ${ctx.config.apiKey}`); },
+    }]),
+    config: [{ key: "apiKey", label: "API Key", type: "text", secret: true }],
+    async validate(ctx) { return { status: "error", message: `测试也回显了 ${ctx.config.apiKey}` }; },
+  };
+  const kv = fakeKv();
+  kv.store.set("v1:tool:cfgsec", JSON.stringify({ apiKey: CONFIG_SECRET }));
+  kv.store.set("v1:acct:cfgsec:SEC1", JSON.stringify({ label: "x", cred: { seatId: "SEC1" }, createdAt: 1, updatedAt: 1 }));
+  kv.store.set("v1:schedidx:cfgsec", JSON.stringify({ day: null, entries: {} }));
+  const { summary } = await tickWith(kv, [tool]);
+  const view = planOf(summary, "cfgsec").accounts[0];
+  assert.ok(!view.message.includes(CONFIG_SECRET), `运行结果泄露了配置 secret：${view.message}`);
+  assert.ok(view.message.includes("•"), `应当已打码：${view.message}`);
+  const tested = await validateAccount({ env: envFor(kv), budget: makeBudget(45), tool, uid: "SEC1", now: cst(10) });
+  assert.ok(!tested.message.includes(CONFIG_SECRET), `测试结果泄露了配置 secret：${tested.message}`);
+});
+
+test("[doubao] checkin 步骤成本按最坏 6 次请求计（detail+report+checkin+复核）", () => {
+  const step = findTool("doubao").steps.find((s) => s.id === "checkin");
+  assert.equal(step.cost, 6);
+});
+
+test("[logs] 清空日志最终确认能越过已删幽灵键，不漏报 more", async () => {
+  const base = fakeKv();
+  const ghosts = [];
+  const ghostKv = Object.create(base);
+  ghostKv.delete = async function deleteGhost(key) {
+    if (!ghosts.includes(key)) ghosts.push(key);
+    return base.delete(key);
+  };
+  ghostKv.list = async function listWithGhosts({ prefix, cursor, limit }) {
+    const page = await base.list({ prefix, cursor: undefined, limit: 1000 });
+    const ghostNames = ghosts.filter((name) => String(name).startsWith(prefix));
+    const live = page.keys.filter((entry) => !ghosts.includes(entry.name));
+    const all = [...ghostNames.map((name) => ({ name })), ...live];
+    const from = cursor ? Number(cursor) : 0;
+    const width = Number.isFinite(limit) ? Math.max(1, limit) : 1000;
+    const slice = all.slice(from, from + width);
+    const next = from + width;
+    return { keys: slice, list_complete: next >= all.length, cursor: next >= all.length ? null : String(next) };
+  };
+  for (let i = 0; i < CLEAR_BUDGET + 1; i += 1) {
+    base.store.set(`v1:run:trae:${String(1000 + i)}:u`, "{}");
+  }
+  const res = await clearRunLog(envFor(ghostKv), "trae");
+  assert.equal(res.deleted, CLEAR_BUDGET);
+  assert.equal(res.more, true, "删满一轮后仍剩 1 条，最终确认必须报 more=true");
+});
+
+
+test("[minimax] 业务接口带网关签名：x-timestamp + x-signature = md5(ts + salt + body)", async () => {
+  // 已知答案：用 Node 的 crypto 核对纯 JS MD5，防止 Worker 与测试环境算法不一致
+  const ts = 1700000000;
+  const salt = "I*7Cf%WZ#S&%1RlZJ&C2";
+  const md5 = (text) => createHash("md5").update(text).digest("hex");
+  assert.deepEqual(minimaxApi.signMinimaxRequest({ timestamp: ts, body: "" }), {
+    "x-timestamp": String(ts),
+    "x-signature": md5(`${ts}${salt}`),
+  });
+  assert.equal(minimaxApi.signMinimaxRequest({ timestamp: ts, body: "" })["x-signature"],
+    "05064c6d0266350eeac121b673536c14", "与社区实测过的网关已知签名答案一致");
+  assert.deepEqual(minimaxApi.signMinimaxRequest({ timestamp: ts, body: "{}" }), {
+    "x-timestamp": String(ts),
+    "x-signature": md5(`${ts}${salt}{}`),
+  });
+
+  const kv = fakeKv();
+  seedMinimax(kv);
+  const stub = stubUpstream({
+    [MM_STATUS]: mmStatus(mmPanel()),
+    [MM_CLAIM]: mmClaimOk({ points: 800 }),
+    [MM_BALANCE]: mmBalanceOk(),
+  });
+  try {
+    const { summary } = await minimaxTick(kv);
+    const view = planOf(summary, "minimax").accounts[0];
+    assert.equal(view.status, "claimed", view.message);
+    for (const path of ["/minimax-cloud/api/v1/signin/status", "/minimax-cloud/api/v1/signin/claim", "/minimax-cloud/api/v1/credit/details"]) {
+      const req = stub.seen.find((r) => r.path === path);
+      assert.ok(req, `没发出 ${path}`);
+      const headers = req.headers;
+      assert.match(String(headers["x-timestamp"]), /^\d{10}$/, `${path} 缺 x-timestamp`);
+      const rawBody = req.method === "POST" ? String(req.body ?? "{}") : "";
+      assert.equal(headers["x-signature"], md5(`${headers["x-timestamp"]}${salt}${rawBody}`),
+        `${path} 的 x-signature 与请求体对不上`);
+    }
+  } finally { stub.restore(); }
+});
+
+test("[minimax] 续期是标准 OAuth：account.minimax.cn/oauth2/token 不带网关签名头，业务请求照常签名", async () => {
+  const kv = fakeKv();
+  const now = cst(10);
+  seedMinimax(kv, "mm-sign-refresh", { expiresAt: String(now - 10) });
+  const stub = stubUpstream({
+    [MM_TOKEN]: mmTokenOk(),
+    [MM_STATUS]: mmStatus(mmPanel({ todayStatus: 3 })),
+  });
+  try {
+    await minimaxTick(kv, now);
+    const tokenReq = stub.seen.find((r) => r.path === "/oauth2/token");
+    assert.ok(tokenReq, "过期账号应当续期");
+    assert.equal(tokenReq.headers["x-signature"], undefined, "OAuth 续期接口不该带网关签名");
+    const statusReq = stub.seen.find((r) => r.path === "/minimax-cloud/api/v1/signin/status");
+    assert.ok(statusReq && statusReq.headers["x-signature"], "续期后的业务请求必须带签名");
   } finally { stub.restore(); }
 });

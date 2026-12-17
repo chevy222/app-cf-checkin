@@ -110,11 +110,14 @@ export default {
         // 而 cost 是预算判定的依据。
         const first = await api.readTravelStatus(ctx);
         if (api.isAuthFail(first)) return { status: "login_required", message: "旅行状态被拒", credits: 0, cred: ctx.rotated };
+        if (first.status === 429) return { status: "rate_limited", message: "旅行状态查询被限频（HTTP 429）", credits: 0, cred: ctx.rotated };
+        if (first.status >= 400) return { status: "error", message: `旅行状态查询失败：HTTP ${first.status}`, credits: 0, cred: ctx.rotated };
         const state = api.dig(first.payload, "state");
 
         if (state === "arrived") {
           const claimed = await api.claimTravel(ctx);
           const reward = api.num(api.dig(claimed.payload, "reward_credit"));
+          if (claimed.status === 429) return { status: "rate_limited", message: "到站礼物领取被限频（HTTP 429）", credits: 0, cred: ctx.rotated };
           if (claimed.status >= 400 || reward === null) {
             // 领奖失败就**不派新行程**：一失败就当 idle 去派，会把这次已到站的礼物顶掉，等于白丢。
             // claim 没成功就说明这趟行程还没结束（上游那边 state 仍是 arrived），下一轮会再试领。
@@ -123,9 +126,10 @@ export default {
           // 领到就**接着派下一趟**：礼物已经到手（积分已发），派新行程只是开下一程，顶不掉任何东西。
           // 派完当天收工（claimed），不再每 30 分钟轮询等到站——下一趟的到站礼物留到明天签到时一起领。
           const departed = await departNext(ctx);
-          if (departed.error) return { status: "error", message: `到站礼物 +${reward}，但${departed.error}`, credits: reward, cred: ctx.rotated };
           if (departed.limit) return { status: "inactive", message: `到站礼物 +${reward}，今日旅行次数已用尽`, credits: reward, cred: ctx.rotated };
           if (departed.inflight) return { status: "claimed", message: `到站礼物 +${reward}，已在旅途中`, credits: reward, cred: ctx.rotated };
+          if (departed.rateLimited) return { status: "rate_limited", message: `到站礼物 +${reward}，但派新行程被限频（HTTP 429）`, credits: reward, cred: ctx.rotated };
+          if (departed.error) return { status: "error", message: `到站礼物 +${reward}，但${departed.error}`, credits: reward, cred: ctx.rotated };
           return { status: "claimed", message: `到站礼物 +${reward}，新行程已派 → ${departed.place}${departed.hours ? `（${departed.hours} 小时后回）` : ""}`, credits: reward, cred: ctx.rotated };
         }
 
@@ -139,9 +143,10 @@ export default {
         }
 
         const departed = await departNext(ctx);
-        if (departed.error) return { status: "error", message: departed.error, credits: 0, cred: ctx.rotated };
         if (departed.limit) return { status: "inactive", message: "今日旅行次数已用尽", credits: 0, cred: ctx.rotated };
         if (departed.inflight) return { status: "claimed", message: "已在旅途中，到站礼物明天再领", credits: 0, cred: ctx.rotated };
+        if (departed.rateLimited) return { status: "rate_limited", message: "派新行程被限频（HTTP 429）", credits: 0, cred: ctx.rotated };
+        if (departed.error) return { status: "error", message: departed.error, credits: 0, cred: ctx.rotated };
         return { status: "claimed", message: `已派新行程 → ${departed.place}${departed.hours ? `（${departed.hours} 小时后回）` : ""}`, credits: 0, cred: ctx.rotated };
       },
     },
@@ -156,6 +161,8 @@ export default {
         const guarded = await guard(ctx);
         if (guarded) return guarded;
         const quota = await api.readQuota(ctx);
+        if (quota.status === 429) return { status: "rate_limited", message: "盲盒额度查询被限频（HTTP 429）", credits: 0, cred: ctx.rotated };
+        if (quota.status >= 400) return { status: "error", message: `盲盒额度查询失败：HTTP ${quota.status}`, credits: 0, cred: ctx.rotated };
         const affordable = api.num(api.dig(quota.payload, "affordable")) || 0;
         if (affordable === 0) return { status: "ok", message: "能量不够开盲盒", credits: 0, cred: ctx.rotated };
 
@@ -190,11 +197,13 @@ export default {
         const want = Math.min(affordable, cap, OPENS_PER_ROUND);
         let opened = 0;
         let credits = 0;
+        let limited = false;
         // 开出来的是什么也记下来：每开一次真扣 10 点能量，日志只写「+3」看不出这 10 点
         // 花得值不值（旧脚本报的就是「名字(品质)」）。
         const labels = [];
         for (let i = 0; i < want; i += 1) {
           const result = await api.openBlindbox(ctx);
+          if (result.status === 429) { limited = true; break; }
           if (result.status >= 400 || api.codeOf(result.payload) !== 0) break;
           const items = api.dig(result.payload, "results") || [];
           // firstCredit 不是冗余：上游把积分挂在 data 层、item 层、instance 层、
@@ -206,11 +215,14 @@ export default {
           }
           opened += 1;
         }
-        if (opened === 0) return { status: "error", message: `有 ${affordable} 个额度但第一发就没成（响应异常）`, credits: 0, cred: ctx.rotated };
+        if (opened === 0) {
+          if (limited) return { status: "rate_limited", message: "开盲盒被限频（HTTP 429）", credits: 0, cred: ctx.rotated };
+          return { status: "error", message: `有 ${affordable} 个额度但第一发就没成（响应异常）`, credits: 0, cred: ctx.rotated };
+        }
         const left = affordable - opened;
         return {
-          status: left > 0 ? "partial" : "claimed",
-          message: `开 ${opened} 个 +${credits}${labels.length ? `：${labels.join("、")}` : ""}${left > 0 ? `，还能开 ${left} 个下一轮再开` : ""}`,
+          status: (left > 0 || limited) ? "partial" : "claimed",
+          message: `开 ${opened} 个 +${credits}${labels.length ? `：${labels.join("、")}` : ""}${limited ? "（中途被限频 HTTP 429）" : ""}${left > 0 ? `，还能开 ${left} 个下一轮再开` : ""}`,
           credits,
           cred: ctx.rotated,
         };
@@ -225,6 +237,8 @@ export default {
         if (guarded) return guarded;
         const chances = await api.readChances(ctx);
         if (api.isAuthFail(chances)) return { status: "login_required", message: "抽奖次数查询被拒", credits: 0, cred: ctx.rotated };
+        if (chances.status === 429) return { status: "rate_limited", message: "抽奖次数查询被限频（HTTP 429）", credits: 0, cred: ctx.rotated };
+        if (chances.status >= 400) return { status: "error", message: `抽奖次数查询失败：HTTP ${chances.status}`, credits: 0, cred: ctx.rotated };
         const balance = api.num(api.dig(chances.payload, "balance")) || 0;
         if (balance === 0) return { status: "ok", message: "没有抽奖机会", credits: 0, cred: ctx.rotated };
 
@@ -236,6 +250,7 @@ export default {
         // 是写死的），所以"响应里没有金额"是常态而不是异常。
         const named = [];
         let blank = 0;
+        let limited = false;
         for (let i = 0; i < want; i += 1) {
           const drawn = await api.drawOnce(ctx);
           // HTTP 层失败与业务层失败都要停手。只看 status 会把"上游 200 + code=非0
@@ -244,6 +259,7 @@ export default {
           // 而 left 正是 partial 判定的基础。
           // code 缺失（null）不算失败 —— 那是"上游没给这个字段"，不是"给了个错值"，
           // 与 codeOf 的语义一致。（blindbox 那边写成 !== 0，是因为它的桩与上游都稳定给 code。）
+          if (drawn.status === 429) { limited = true; break; }
           const code = api.codeOf(drawn.payload);
           if (drawn.status >= 400 || (code !== null && code !== 0)) break;
           const granted = api.drawCredit(drawn.payload);
@@ -255,13 +271,17 @@ export default {
           }
           drew += 1;
         }
-        if (drew === 0) return { status: "error", message: `有 ${balance} 次机会但第一发就没成（响应异常）`, credits: 0, cred: ctx.rotated };
+        if (drew === 0) {
+          if (limited) return { status: "rate_limited", message: "抽奖被限频（HTTP 429）", credits: 0, cred: ctx.rotated };
+          return { status: "error", message: `有 ${balance} 次机会但第一发就没成（响应异常）`, credits: 0, cred: ctx.rotated };
+        }
         const left = balance - drew;
         // 拿不到金额就报奖名；**绝不用 `+0`** —— 那是拿一个假测量值冒充"没中奖"，
         // 而用户其实中了（只是几分钟后才到账）。零与"不知道"必须分开说。
         const bits = [];
         if (named.length) bits.push(`上游只回奖名：${named.join("、")}`);
         if (blank) bits.push(`${blank} 次上游没回结果`);
+        if (limited) bits.push("中途被限频 HTTP 429");
         const note = bits.length ? `（${bits.join("；")}）` : "";
         return {
           status: left > 0 ? "partial" : "claimed",
@@ -279,6 +299,9 @@ export default {
         const guarded = await guard(ctx);
         if (guarded) return guarded;
         const streak = await api.readStreak(ctx);
+        if (api.isAuthFail(streak)) return { status: "login_required", message: "连签天数查询被拒", credits: 0, cred: ctx.rotated };
+        if (streak.status === 429) return { status: "rate_limited", message: "连签天数查询被限频（HTTP 429）", credits: 0, cred: ctx.rotated };
+        if (streak.status >= 400) return { status: "error", message: `连签天数查询失败：HTTP ${streak.status}`, credits: 0, cred: ctx.rotated };
         const days = api.num(api.dig(api.dig(streak.payload, "streak"), "days")) || 0;
         const unlocked = api.workbuddyRedeemTiers.filter((row) => days >= row.days);
         if (unlocked.length === 0) {
@@ -290,19 +313,24 @@ export default {
 
         let credits = 0;
         let redeemed = 0;
+        let failed = 0;
+        let limited = false;
         const notes = [];
         for (const row of unlocked) {
           const result = await api.redeemTier(ctx, row.tier);
           // 409 = 这一档已经换过，403 = 天数不够 —— 两种都是"正常无事"，不是失败
           if (result.status === 409 || result.status === 403) { notes.push(`${row.tier} 已换或不够`); continue; }
-          if (result.status >= 400 || api.codeOf(result.payload) !== 0) { notes.push(`${row.tier} 失败`); continue; }
+          if (result.status === 429) { limited = true; notes.push(`${row.tier} 被限频 HTTP 429`); break; }
+          if (result.status >= 400 || api.codeOf(result.payload) !== 0) { failed += 1; notes.push(`${row.tier} 失败（HTTP ${result.status}）`); continue; }
           const granted = api.firstCredit(result.payload, null);
           credits += granted;
           redeemed += 1;
           notes.push(`${row.tier} +${granted}`);
         }
+        if (!redeemed && limited) return { status: "rate_limited", message: `兑换被限频（HTTP 429）：${notes.join("、")}`, credits: 0, cred: ctx.rotated };
+        if (!redeemed && failed) return { status: "error", message: `兑换全部失败：${notes.join("、")}`, credits: 0, cred: ctx.rotated };
         return {
-          status: redeemed ? "claimed" : "ok",
+          status: redeemed && (failed || limited) ? "partial" : (redeemed ? "claimed" : "ok"),
           message: `${redeemed} 档兑换：${notes.join("、")}`,
           credits,
           cred: ctx.rotated,
@@ -319,6 +347,8 @@ export default {
         if (guarded) return guarded;
         const listed = await api.readTasks(ctx);
         if (api.isAuthFail(listed)) return { status: "login_required", message: "任务列表被拒", credits: 0, cred: ctx.rotated };
+        if (listed.status === 429) return { status: "rate_limited", message: "任务列表查询被限频（HTTP 429）", credits: 0, cred: ctx.rotated };
+        if (listed.status >= 400) return { status: "error", message: `任务列表查询失败：HTTP ${listed.status}`, credits: 0, cred: ctx.rotated };
         const tasks = api.dig(listed.payload, "tasks") || [];
 
         // 状态机按 accept_status 分流，页面上实测过 18 个任务的真实取值：
@@ -373,6 +403,7 @@ export default {
         if (pending.length > 0) {
           const batch = pending.slice(0, TASKS_PER_ROUND);
           const accepted = await api.acceptTasks(ctx, batch.map((task) => task.task_code));
+          if (accepted.status === 429) return { status: "rate_limited", message: "任务接领被限频（HTTP 429）", credits: 0, cred: ctx.rotated };
           if (accepted.status >= 400) {
             const code = api.codeOf(accepted.payload);
             const msg = String((accepted.payload && (accepted.payload.msg ?? accepted.payload.message)) ?? "");
@@ -405,12 +436,17 @@ export default {
             } else {
               // 上游没给逐项结果：只能靠回读确认，否则就如实说不确定
               const after = await api.readTasks(ctx);
-              const nowCodes = new Set(batch.map((task) => task.task_code));
-              const landed = (api.dig(after.payload, "tasks") || [])
-                .filter((task) => nowCodes.has(task.task_code) && task.accept_status !== "not_accepted").length;
-              acceptedNote = landed === batch.length
-                ? `，已接领 ${landed} 个新任务（等完成后才能领）`
-                : `，接领后回读只确认了 ${landed}/${batch.length} 个，其余可能没登记上`;
+              if (after.status === 429) return { status: "rate_limited", message: "任务接领后回读被限频（HTTP 429）", credits: 0, cred: ctx.rotated };
+              if (after.status >= 400) {
+                acceptedNote = `，接领后回读失败（HTTP ${after.status}），无法确认是否登记`;
+              } else {
+                const nowCodes = new Set(batch.map((task) => task.task_code));
+                const landed = (api.dig(after.payload, "tasks") || [])
+                  .filter((task) => nowCodes.has(task.task_code) && task.accept_status !== "not_accepted").length;
+                acceptedNote = landed === batch.length
+                  ? `，已接领 ${landed} 个新任务（等完成后才能领）`
+                  : `，接领后回读只确认了 ${landed}/${batch.length} 个，其余可能没登记上`;
+              }
             }
           }
         }
@@ -423,9 +459,11 @@ export default {
         const batch = ready.slice(0, TASKS_PER_ROUND);
         let claimedCount = 0;
         let credits = 0;
+        let limited = false;
         const failed = [];
         for (const task of batch) {
           const result = await api.claimTask(ctx, task.task_code);
+          if (result.status === 429) { limited = true; break; }
           if (result.status >= 400) {
             // 失败原因必须进 message —— 这是这条运行日志唯一的诊断出口，
             // 只写"全部失败"的话，401（凭据要重录）和 404（任务已下架）在界面上长得一样
@@ -445,11 +483,15 @@ export default {
           claimedCount += 1;
           credits += api.num(api.dig(result.payload, "credit")) || 0;
         }
+        if (limited) failed.push("中途被限频 HTTP 429");
         const failNote = failed.length ? `，失败：${failed.join("；")}` : "";
-        if (claimedCount === 0) return { status: "error", message: `${batch.length} 个任务领取全部失败${failNote}`, credits: 0, cred: ctx.rotated };
+        if (claimedCount === 0) {
+          if (limited) return { status: "rate_limited", message: `任务奖励领取被限频（HTTP 429）${failNote}`, credits: 0, cred: ctx.rotated };
+          return { status: "error", message: `${batch.length} 个任务领取全部失败${failNote}`, credits: 0, cred: ctx.rotated };
+        }
         const left = ready.length - claimedCount;
         return {
-          status: left > 0 ? "partial" : "claimed",
+          status: (left > 0 || limited) ? "partial" : "claimed",
           message: `领到 ${claimedCount} 个任务奖励 +${credits}${failNote}${blockNote}${acceptedNote}${skipNote}${left > 0 ? `，还有 ${left} 个下一轮领` : ""}`,
           credits,
           cred: ctx.rotated,
@@ -472,6 +514,8 @@ export default {
 // 返回四选一：{ place } 派成了 / { limit } 今日趟数用尽 / { inflight } 已在途中 / { error }。
 async function departNext(ctx) {
   const config = await api.readTravelConfig(ctx);
+  if (config.status === 429) return { rateLimited: true };
+  if (config.status >= 400) return { error: `旅行配置查询失败：HTTP ${config.status}` };
   const locations = api.dig(config.payload, "locations") || [];
   if (!locations.length) return { error: "旅行配置里没有可选地点" };
   const rejected = [];
@@ -504,7 +548,9 @@ async function guard(ctx) {
   if (result.rotated) ctx.rotated = result.rotated;
   if (result.error) {
     return {
-      status: result.authFailed ? "login_required" : "error",
+      status: result.authFailed ? "login_required"
+        : result.rateLimited ? "rate_limited"
+          : (result.transient ? "waiting" : "error"),
       message: result.error,
       credits: 0,
       cred: result.rotated || null,
